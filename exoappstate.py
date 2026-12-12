@@ -426,7 +426,9 @@ class ExoAppState:
             return False
         try:
             converter.convertGames()
-            self.clearSelection()
-            return True
+            succeeded = getattr(converter, 'lastBuildSucceeded', True)
+            if succeeded:
+                self.clearSelection()
+            return bool(succeeded)
         finally:
             self.setBuildOutputName('')

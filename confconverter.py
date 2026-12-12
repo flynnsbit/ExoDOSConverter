@@ -2,7 +2,10 @@ import os
 from commandhandler import CommandHandler
 import util
 import dosboxconfv6
-import chardet
+try:
+    import chardet
+except ImportError:  # pragma: no cover - optional in minimal packcli runtime
+    chardet = None
 import lists
 import shutil
 
@@ -214,11 +217,15 @@ class ConfConverter:
             # Handle old DOS file with cp437 encoding (falsely detected as TIS-620, EUC-KR)
             subBatRaw = open(subBat, 'rb')
             rawdata = subBatRaw.read()
-            result = chardet.detect(rawdata)
-            encodingDic = {'TIS-620': 'cp437', 'EUC-KR': 'cp437', 'CP949': 'cp949'}
-            # TODO Survey this fix is ok ...
-            encoding = result['encoding'] if result['encoding'] not in encodingDic else encodingDic[result['encoding']]
             subBatRaw.close()
+            if chardet is not None:
+                result = chardet.detect(rawdata)
+                encodingDic = {'TIS-620': 'cp437', 'EUC-KR': 'cp437', 'CP949': 'cp949'}
+                detected = result.get('encoding')
+                encoding = detected if detected and detected not in encodingDic else encodingDic.get(detected, 'cp437')
+            else:
+                result = {'encoding': 'cp437'}
+                encoding = 'cp437'
             # TODO is encoding is None use 'cp1252' ?
             self.logger.log('    Handle Bat File (enc:%s->%s) %s' % (result['encoding'],encoding, subBat), self.logger.WARNING)
             handledSubFiles.append(subBat.lower())
@@ -230,15 +237,19 @@ class ConfConverter:
                 if cmdline.lower().rstrip(' \n\r') == 'c:' and gGator.conversionType == util.mister:
                     self.logger.log('      Remove c: for MiSTeR', self.logger.WARNING)
                 else:
-                    if 'c:\\' in cmdline.lower():
+                    stripped_cmd = cmdline.rstrip(' \n\r')
+                    lower_cmd = stripped_cmd.lower()
+                    if lower_cmd == 'choice' or lower_cmd.startswith('choice '):
+                        suffix = cmdline[len('choice'):]
+                        cmdline = ('JCHOICE' if cmdline.startswith('CHOICE') else 'jchoice') + suffix
+                    elif 'c:\\' in lower_cmd:
                         if gGator.conversionType == util.mister:
-                            # TODO might need win3x fix
-                            cmdline = cmdline.replace('c:', 'E:\\GAMES\\' + gGator.game).replace('C:', 'E:\\GAMES\\' + gGator.game)
+                            # Single-VHD MiSTer packs keep games on C:\GAMES\... (no E: drive).
+                            # Leave imgmount/cd paths intact for mister.handleRunBat().
+                            pass
                         else:
                             if not gGator.isWin3x():
-                                cmdline = cmdline.replace('c:','c:\\'+gGator.game).replace('C:','C:\\'+gGator.game)
-                    elif cmdline.lower().startswith('choice '):
-                        cmdline = cmdline.replace('choice ', 'jchoice ').replace('CHOICE ', 'JCHOICE ')
+                                cmdline = cmdline.replace('c:', 'c:\\' + gGator.game).replace('C:', 'C:\\' + gGator.game)
                     else:
                         self.__handlePotentialSubFile__(cmdline, gGator, handledSubFiles, whereWeAt)
                     subBatFileClone.write(cmdline)

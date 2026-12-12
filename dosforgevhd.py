@@ -19,6 +19,8 @@ Config keys (via conversionConf / conf-exo.conf):
 * ``misterDosInstallProfile`` — ``minimal`` or ``full`` (default full)
 * ``misterDosforgeBootAssets`` — optional dosassets path override
 * ``misterSaveBufferMiB`` — extra free space for saves (default 64)
+* ``misterSaveBufferPercent`` — optional percent of staged bytes, on top
+  of the MiB knob. Unset leaves existing packs on the 64 MiB behavior.
 
 Falls back to the caller when dosforge is unavailable (see
 ``exoconverter`` wiring).
@@ -371,7 +373,7 @@ class DosforgeVhdBuilder:
         includeQemm = str(
             self.conversionConf.get('misterIncludeQemm', 'true') or 'true'
         ).strip().lower() not in ('0', 'false', 'no', 'off')
-        launcher = 'none' if mode == 'single' else str(
+        launcher = 'single' if mode == 'single' else str(
             self.conversionConf.get('misterLauncher', 'mymenu') or 'mymenu'
         )
 
@@ -428,12 +430,25 @@ class DosforgeVhdBuilder:
             bufferBytes = 64 * 1024 * 1024
 
         # requiredFree already includes growth/copy/FAT safety from ao486vhd.
-        # Add DOS system estimate and optional extra save buffer if conf raises it.
+        # Add DOS system estimate, then the save-buffer top-up.
         base = int(requiredFree) + _DOS_SYSTEM_ESTIMATE_BYTES
-        # If user asked for more than the built-in 50 MiB growth buffer, top up.
         builtinGrowth = getattr(self._helper, 'GROWTH_BUFFER_BYTES', 50 * 1024 * 1024)
-        if bufferBytes > builtinGrowth:
-            base += bufferBytes - builtinGrowth
+        try:
+            import sys as _sys
+
+            if self.scriptDir not in _sys.path:
+                _sys.path.insert(0, self.scriptDir)
+            from packcli.headroom import extra_save_bytes
+
+            base += extra_save_bytes(
+                stagedBytes,
+                bufferMiB,
+                self.conversionConf.get('misterSaveBufferPercent'),
+                builtinGrowth,
+            )
+        except Exception:
+            if bufferBytes > builtinGrowth:
+                base += bufferBytes - builtinGrowth
 
         sizeBytes = max(_MIN_VHD_BYTES, int(math.ceil(base / (1024 * 1024.0)) * 1024 * 1024))
 
@@ -569,21 +584,47 @@ class DosforgeVhdBuilder:
                 return root
         return None
 
+    @staticmethod
+    def _dirHasBootImage(path):
+        """Return True if path contains a floppy/boot disk image (not just readme.txt)."""
+        if not os.path.isdir(path):
+            return False
+        try:
+            for entry in os.listdir(path):
+                lower = entry.lower()
+                if lower.endswith(('.img', '.ima', '.vhd', '.zip', '.7z', '.cab')):
+                    full = os.path.join(path, entry)
+                    if os.path.isfile(full) and os.path.getsize(full) > 0:
+                        return True
+        except OSError:
+            return False
+        return False
+
     def _resolveDosassetsForBootMode(self, bootMode):
         """Return (assets_root, path_for_--boot-assets-path).
 
         dosforge's ``--boot-assets-path`` must point at the **mode directory**
-        that contains Disk1.img (e.g. ``…/dosassets/msdos622``), not the
-        parent ``dosassets/`` root.  If we only set the env root and omit the
-        flag, dosforge resolves ``msdos622`` via ``DOSFORGE_DOSASSETS_DIR``.
+        that contains the actual install image (e.g. ``…/dosassets/msdos622``
+        or ``…/dosassets/w95`` for ``msdos71``).  If a mode dir only holds a
+        skeleton ``readme.txt`` while ``w95/Boot.img`` holds the real image,
+        prefer the directory that actually contains boot media.
         """
         root = self._discoverDosassetsRoot()
         if not root:
             return None, None
         mode = (bootMode or '').strip().lower()
+        if mode == 'msdos71':
+            for sub in ('w95', 'msdos71'):
+                candidate = os.path.join(root, sub)
+                if self._dirHasBootImage(candidate):
+                    return root, candidate
+            # Neither subdir has an image; let dosforge resolve via DOSFORGE_DOSASSETS_DIR.
+            return root, None
         sub = self._BOOT_MODE_ASSET_SUBDIR.get(mode)
         if sub:
             modePath = os.path.join(root, sub)
+            if self._dirHasBootImage(modePath):
+                return root, modePath
             if os.path.isdir(modePath):
                 return root, modePath
         # Mode subdir missing: pass root and hope, or freedos fallback

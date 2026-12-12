@@ -37,6 +37,9 @@ class PackRecipe:
     pminit_gus: bool = False
     long_game_folder: bool = True
     generate_readme_ans: bool = True
+    # None keeps the historical 64 MiB save buffer. 10 means add 10% of
+    # the staged game bytes on top of that.
+    save_buffer_percent: Optional[int] = None
 
     def resolved(self) -> "PackRecipe":
         r = PackRecipe(
@@ -56,6 +59,7 @@ class PackRecipe:
             pminit_gus=bool(self.pminit_gus),
             long_game_folder=bool(self.long_game_folder),
             generate_readme_ans=bool(self.generate_readme_ans),
+            save_buffer_percent=self.save_buffer_percent,
         )
         # Always stage both trees for portability across hardware.
         r.include_ultrasnd = True
@@ -63,7 +67,23 @@ class PackRecipe:
         if r.audio == "gus":
             r.prefer_gus = True
             r.pminit_gus = True
+        # The Mac app writes "auto": one game boots into that game, more
+        # than one boots MyMenu. Explicit mymenu/none is left alone.
+        if (r.launcher or "").strip().lower() == "auto":
+            r.launcher = "none" if len(r.games) == 1 else "mymenu"
         return r
+
+
+def _as_optional_percent(val: Any) -> Optional[int]:
+    if val is None or val == "":
+        return None
+    try:
+        number = int(val)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    return number
 
 
 def _as_bool(val: Any, default: bool = False) -> bool:
@@ -129,4 +149,7 @@ def load_recipe(path: str | Path) -> PackRecipe:
         pminit_gus=_as_bool(opts.get("pminit_gus")),
         long_game_folder=_as_bool(opts.get("long_game_folder"), True),
         generate_readme_ans=_as_bool(opts.get("generate_readme_ans"), True),
+        save_buffer_percent=_as_optional_percent(
+            opts.get("save_buffer_percent", data.get("save_buffer_percent"))
+        ),
     ).resolved()

@@ -203,9 +203,11 @@ def _build_table() -> Dict[str, DosCapabilities]:
         menu=True,
         label="MS-DOS 7.1 (Win9x)",
         prefer_fat32=True,
-        # Win9x DOS often still has C:\DOS or C:\WINDOWS\COMMAND — pack stages DOS/
+        # dosforge OSR2 SYS A: C: installs COMMAND.COM at C:\COMMAND.COM;
+        # boot-c stages HIMEM/EMM386/SETVER under C:\DOS\.
         himem=r"C:\DOS\HIMEM.SYS",
         emm=r"C:\DOS\EMM386.EXE",
+        command=r"C:\COMMAND.COM",
     )
     t["pcdos7"] = _ms5_plus(
         "pcdos7", menu=True, label="PC-DOS 7", prefer_fat32=False

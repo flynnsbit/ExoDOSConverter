@@ -1,4 +1,6 @@
 import os
+import re
+import shlex
 import util
 import shutil
 import ntpath
@@ -111,11 +113,14 @@ def batsAndMounts(gGator):
                     gGator.logger.log('      <ERROR> Impossible to convert "%s" command' % line, gGator.logger.ERROR)
                     launchBat.write(line + '\n')
             elif line.lower() in ['d:', 'f:', 'g:', 'h:', 'i:', 'j:', 'k:']:
-                launchBat.write('f:\n')
+                # Single-VHD packs mount CD-ROM as D: via SHSUCDX /L:D.
+                launchBat.write('d:\n')
+            elif line.lower().startswith('config '):
+                launchBat.write(convertSoundConfig(line) + '\n')
             elif line.lower() == 'call run' or line.lower() == 'call run.bat':
-                script_dir = getattr(gGator, 'scriptDir', os.path.dirname(os.path.abspath(__file__)))
-                if misteroverrides.needs_run_bat_handling(script_dir, gGator.game, logger=gGator.logger):
-                    handleRunBat(gGator)
+                # Always sanitize run.bat for MiSTer native DOS (sound menu
+                # choice/CONFIG -set/imgmount commands), not just override-listed titles.
+                handleRunBat(gGator)
                 # Always terminate the line — missing CRLF here produced the
                 # classic "call runcall run" / "call run.batcall run.bat" bug.
                 launchBat.write(line + '\n')
@@ -157,11 +162,19 @@ def batsAndMounts(gGator):
 # Treat run.bat command inside game directory
 def handleRunBat(gGator):
     runBat = os.path.join(gGator.getLocalGameDataOutputDir(), 'run.bat')
+    if not os.path.exists(runBat):
+        # Case-insensitive lookup on macOS/Linux
+        dataDir = gGator.getLocalGameDataOutputDir()
+        if os.path.isdir(dataDir):
+            for entry in os.listdir(dataDir):
+                if entry.lower() == 'run.bat':
+                    runBat = os.path.join(dataDir, entry)
+                    break
     if os.path.exists(runBat):
-        runFile = open(runBat, 'r')
-        runFileClone = open(runBat + '1', 'w', newline='\r\n')
-        # Clone run.bat and only modify imgmount lines
-        # Add some hardcoded lines which are impossible to handle
+        runFile = open(runBat, 'r', encoding='latin-1', errors='replace')
+        runFileClone = open(runBat + '1', 'w', encoding='latin-1', newline='\r\n')
+        # Clone run.bat and rewrite DOSBox-only commands (imgmount, CONFIG -set, bare choice)
+        # Add some hardcoded lines which are impossible to handle generically
         handled = {
             'imgmount d ".\\cd\\comma2.iso" ".\\cd\\comma1.iso" ".\\cd\\cover3.cue" -t cdrom': 'imgset ide10 "/cd/comcon/comma2.iso"',
             'imgmount d ".\\cd\\cover3.cue" ".\\cd\\comma2.iso" ".\\cd\\comma1.iso" -t cdrom': 'imgset ide10 "/cd/comcon/cover3.cue"',
@@ -173,34 +186,56 @@ def handleRunBat(gGator):
                 'imgset ide10 "/cd/comconra/redal3.cue"',
             'imgmount d .\\cd\\redal4.cue -t cdrom': 'imgset ide10 "/cd/comconra/redal4.cue"'
         }
-        for cmdline in runFile.readlines():
-            cmdline = cmdline.lstrip('@ ').rstrip(' \n\r')
-            if cmdline.lower().startswith("imgmount "):
-                if cmdline not in handled:
-                    handled[cmdline] = convertImgMount(cmdline, gGator)
-                runFileClone.write(handled[cmdline] + '\n')
-            elif cmdline.lower().startswith("config "):
-                converted_sound_command = convertSoundConfig(cmdline)
-                runFileClone.write(converted_sound_command + '\n')
-            else:
-                runFileClone.write(cmdline + '\n')
+        if_prefix_re = re.compile(r'^(if\s+(?:not\s+)?exist\s+\S+\s+)(.+)$', re.IGNORECASE)
+        for rawline in runFile.readlines():
+            cmdline = rawline.lstrip('@ ').rstrip(' \n\r')
+            rewritten = _rewriteRunBatLine(cmdline, handled, if_prefix_re, gGator)
+            runFileClone.write(rewritten.rstrip('\r\n') + '\n')
         runFileClone.close()
         runFile.close()
         # Delete runbat and rename runbat clone to runbat
-        os.remove(os.path.join(gGator.getLocalGameDataOutputDir(), 'run.bat'))
-        os.rename(os.path.join(gGator.getLocalGameDataOutputDir(), 'run.bat1'), os.path.join(gGator.getLocalGameDataOutputDir(), 'run.bat'))
+        os.remove(runBat)
+        os.rename(runBat + '1', runBat)
     else:
-        gGator.logger.log('    <ERROR> run.bat not found', gGator.logger.ERROR)
+        gGator.logger.log('    <WARNING> run.bat not found', gGator.logger.WARNING)
+
+
+def _rewriteRunBatLine(cmdline, handled, if_prefix_re, gGator):
+    """Rewrite a single run.bat line (including IF EXIST ... prefixed lines) for MiSTer DOS."""
+    prefix = ''
+    body = cmdline
+    m = if_prefix_re.match(cmdline)
+    if m:
+        prefix = m.group(1)
+        body = m.group(2).strip()
+
+    low = body.lower()
+    if low == 'choice' or low.startswith('choice '):
+        replacement = ('JCHOICE' if body.startswith('CHOICE') else 'jchoice') + body[len('choice'):]
+        return prefix + replacement
+    if low.startswith('imgmount '):
+        # DOSBox unmount (`imgmount -u d`) has no native DOS equivalent; drop/comment cleanly.
+        if re.match(r'^imgmount\s+-u\b', low):
+            return 'REM ' + cmdline
+        if body not in handled:
+            handled[body] = convertImgMount(body, gGator).rstrip('\r\n')
+        # If prefixed with IF EXIST ..., inline imgset (misterbatrules upgrades it to CALL imgtry).
+        return prefix + handled[body]
+    if low.startswith('config '):
+        converted = convertSoundConfig(body)
+        if converted.startswith('REM '):
+            return 'REM ' + cmdline
+        return prefix + converted
+    return cmdline
 
 
 # Convert sound command for MiSTeR
 def convertSoundConfig(line):
-    if 'mididevice' in line:
-        if 'mt32' in line:
+    low = line.lower()
+    if 'mididevice' in low:
+        if 'mt32' in low:
             return 'mt32-pi -m -v'
-        elif 'fluidsynth' in line:
-            return 'mt32-pi -g -v'
-        elif 'default' in line:
+        elif 'fluidsynth' in low:
             return 'mt32-pi -g -v'
     return 'REM ' + line
 
@@ -222,38 +257,45 @@ def convertBoot(line, gGator):
 
 # Determine type of files
 def handlesFileType(line, pathPos, gGator):
-    params = line.split(' ')
-    # TODO Boot command without parameter will crash here, needs to be parsed properly
-    path = params[pathPos].replace('"', '')
-    if params[0] in ['imgmount', 'mount']:
-        if params[-1].rstrip('\n\r ') == 'cdrom' or params[-1].rstrip('\n\r ') == 'iso':
+    try:
+        params = shlex.split(line, posix=False)
+    except ValueError:
+        params = line.split(' ')
+    if len(params) <= pathPos:
+        return 'REM ' + line + '\n'
+    path = params[pathPos].strip('"\'')
+    if params[0].lower() in ['imgmount', 'mount']:
+        if params[-1].rstrip('\n\r ').lower() in ('cdrom', 'iso'):
             localPath = locateMountedFiles(path, gGator)
-            misterCommand = convertCD(localPath, gGator, params[1])
-            # params size > 5 and not extras param like -fs ?
+            misterCommand = convertCD(localPath, gGator, params[1].lower())
+            # Multi-disc imgmount: move sibling images too (skip flags like -t/-fs).
             if len(params) > 5 and params[3] != '-t':
                 i = 3
                 while i < (len(params) - 2):
-                    print(params[i])
-                    localPath = locateMountedFiles(params[i].replace('"', ''), gGator)
+                    if params[i].startswith('-'):
+                        break
+                    localPath = locateMountedFiles(params[i].strip('"\''), gGator)
                     # Only move the other CDs
-                    convertCD(localPath, gGator, params[1])
+                    convertCD(localPath, gGator, params[1].lower())
                     i = i + 1
             return misterCommand
-        elif params[-1].rstrip('\n\r ') == 'floppy':
+        elif params[-1].rstrip('\n\r ').lower() == 'floppy':
             localPath = locateMountedFiles(path, gGator)
-            misterCommand = convertFloppy(localPath, gGator, params[1])
+            misterCommand = convertFloppy(localPath, gGator, params[1].lower())
             # Multi-disk floppy imgmount: move sibling images too (e.g. CKeen6
             # ALIENS_D1/D2/D3). Only the first image gets the imgset line.
             if len(params) > 5 and params[3] != '-t':
                 i = 3
                 while i < (len(params) - 2):
-                    sibling = locateMountedFiles(params[i].replace('"', ''), gGator)
-                    convertFloppy(sibling, gGator, params[1], emit_command=False)
+                    if params[i].startswith('-'):
+                        break
+                    sibling = locateMountedFiles(params[i].strip('"\''), gGator)
+                    convertFloppy(sibling, gGator, params[1].lower(), emit_command=False)
                     i = i + 1
             return misterCommand
         else:  # Treat default version as cd
             localPath = locateMountedFiles(path, gGator)
-            if params[1].rstrip('\n\r ') == 'c':
+            if params[1].rstrip('\n\r ').lower() == 'c':
                 return convertBootDisk(localPath, gGator)
             else:
                 return convertCD(localPath, gGator)
@@ -400,18 +442,57 @@ def convertCD(localPath, gGator, letter='d'):
                 'needs a per-game override' % (gGator.game, imgmountDir),
                 gGator.logger.WARNING)
         else:
-            cdFiles = [file for file in os.listdir(imgmountDir) if
-                       os.path.splitext(ntpath.basename(localPath))[0] == os.path.splitext(file)[0]
-                       and os.path.splitext(file)[-1].lower() in ['.ccd', '.sub', '.cue', '.iso', '.img', '.bin']]
+            stem_lower = os.path.splitext(ntpath.basename(localPath))[0].lower()
+            cue_refs = set()
+            compressed_audio_refs = []
+            if localPath.lower().endswith('.cue') and os.path.isfile(localPath):
+                try:
+                    with open(localPath, 'r', encoding='latin-1', errors='replace') as cue_fh:
+                        for cue_line in cue_fh:
+                            m_file = re.match(r'^\s*FILE\s+"([^"]+)"', cue_line, re.IGNORECASE)
+                            if not m_file:
+                                m_file = re.match(r'^\s*FILE\s+(\S+)', cue_line, re.IGNORECASE)
+                            if m_file:
+                                ref_base = ntpath.basename(m_file.group(1)).lower()
+                                cue_refs.add(ref_base)
+                                if os.path.splitext(ref_base)[1] in ('.ogg', '.mp3', '.flac', '.fla'):
+                                    compressed_audio_refs.append(ref_base)
+                except OSError:
+                    pass
+            if compressed_audio_refs:
+                gGator.logger.log(
+                    '      <WARNING> %s CUE references compressed CD audio (%s); '
+                    'MiSTer ao486 IDE CD requires raw BIN/IMG or CHD for CD audio'
+                    % (gGator.game, ', '.join(compressed_audio_refs[:3])),
+                    gGator.logger.WARNING,
+                )
+
+            cdFiles = [
+                file for file in os.listdir(imgmountDir)
+                if (
+                    os.path.splitext(file)[0].lower() == stem_lower
+                    and os.path.splitext(file)[-1].lower() in ['.ccd', '.sub', '.cue', '.iso', '.img', '.bin', '.chd']
+                ) or file.lower() in cue_refs
+            ]
             for cdFile in cdFiles:
-                gGator.logger.log("      move %s to %s folder" % (cdFile, 'cd'))
-                shutil.move(os.path.join(imgmountDir, cdFile), gameCDDir)
-            # Move all music files except FLAC an FLA
+                src = os.path.join(imgmountDir, cdFile)
+                dst = os.path.join(gameCDDir, cdFile)
+                if os.path.isfile(src) and os.path.abspath(src) != os.path.abspath(dst):
+                    gGator.logger.log("      move %s to %s folder" % (cdFile, 'cd'))
+                    if os.path.exists(dst):
+                        os.remove(dst)
+                    shutil.move(src, dst)
+            # Move remaining WAV/OGG/MP3 music files next to the disc
             musicFiles = [file for file in os.listdir(imgmountDir)
                           if os.path.splitext(file)[-1].lower() in ['.ogg', '.mp3', '.wav']]
             for musicFile in musicFiles:
-                gGator.logger.log("      move %s to %s folder" % (musicFile, 'cd'))
-                shutil.move(os.path.join(imgmountDir, musicFile), gameCDDir)
+                src = os.path.join(imgmountDir, musicFile)
+                dst = os.path.join(gameCDDir, musicFile)
+                if os.path.isfile(src) and os.path.abspath(src) != os.path.abspath(dst):
+                    gGator.logger.log("      move %s to %s folder" % (musicFile, 'cd'))
+                    if os.path.exists(dst):
+                        os.remove(dst)
+                    shutil.move(src, dst)
             # Delete all FLAC and FLA files
             flacFiles = [file for file in os.listdir(imgmountDir)
                          if os.path.splitext(file)[-1].lower() in ['.flac', '.fla']]
@@ -493,11 +574,11 @@ def convertBootDisk(localPath, gGator):
 
 # Convert mounted or imgmounted folder
 def convertMountedFolder(letter, localPath, gGator):
-    if localPath.endswith('\\'):
-        localPath = localPath[:-1]
-    # TODO game\basename is not good either, path is lost !! needs reduction of the path instead / missing parts
-    gGator.logger.log("      subst folder %s as %s:" % (ntpath.basename(localPath), letter))
-    return 'subst ' + letter + ': /d\nsubst ' + letter + ': ' + gGator.game + '\\' + ntpath.basename(localPath)
+    localPath = localPath.rstrip('\\/')
+    base = ntpath.basename(localPath)
+    gGator.logger.log("      subst folder %s as %s:" % (base, letter))
+    rel = base if gGator.isWin3x() else (gGator.game + '\\' + base)
+    return 'subst ' + letter + ': /d\nsubst ' + letter + ': .\\' + rel + '\n'
 
 
 # Create Setup.bat file

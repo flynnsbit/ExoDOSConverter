@@ -66,10 +66,11 @@ def default_output() -> str:
 
 
 def default_dosassets() -> str:
-    """Resolve dosassets root (contains msdos622/, freedos/, …).
+    """Resolve dosassets root (contains msdos622/, freedos/, w95/, …).
 
     Order: env → config → sibling of this converter checkout → ~/Projects/dosforge
-    → ~/.dosforge. Prefers a tree that has msdos622 or freedos media.
+    → ~/.dosforge. Prefers a tree that has install media. MS-DOS 7.1 uses
+    ``w95/Boot.img`` (the Windows 95 OSR2 emergency boot disk).
     """
     candidates = [
         env_path("DOSFORGE_DOSASSETS_DIR"),
@@ -94,6 +95,11 @@ def default_dosassets() -> str:
             score += 1
         if (p / "msdos622").is_dir():
             score += 1
+        for sub in ("w95", "msdos71"):
+            for name in ("Boot.img", "BOOT.IMG", "boot.img", "BOOT.IMA"):
+                if (p / sub / name).is_file():
+                    score += 2
+                    break
         return score
 
     best = ""
@@ -108,6 +114,7 @@ def default_dosassets() -> str:
             "freedos",
             "msdos71",
             "msdos5",
+            "w95",
         ):
             c = str(p.parent)
         s = _score(c)

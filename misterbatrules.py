@@ -47,9 +47,11 @@ DEVICE_DRIVE_LETTER = {
     'ide01': 'D',   # bootdisk primary slave (rare; placeholder)
 }
 
-# Regex for imgset lines. Captures device, path. Optional leading whitespace.
-IMGSET_RE = re.compile(r'^\s*imgset\s+(?P<device>\S+)\s+"(?P<path>[^"]+)"\s*$',
-                        re.IGNORECASE)
+# Regex for imgset lines (optional leading `IF [NOT] EXIST <token>` prefix).
+IMGSET_RE = re.compile(
+    r'^(?P<prefix>\s*(?:if\s+(?:not\s+)?exist\s+\S+\s+)?)imgset\s+(?P<device>\S+)\s+"(?P<path>[^"]+)"\s*$',
+    re.IGNORECASE,
+)
 
 
 def _derive_chd_path(orig_path):
@@ -94,6 +96,7 @@ def apply_r1(line, target='mister'):
     if not m:
         return line
 
+    prefix = m.group('prefix') or ''
     device = m.group('device').lower()
     path = m.group('path')
 
@@ -115,26 +118,28 @@ def apply_r1(line, target='mister'):
         return [
             'REM native %s: copy %s to FAT32 USB root' % (target, basename),
             'REM then: CALL C:\\DRIVERS\\HW\\PGUSCD.BAT load n',
-            'CALL C:\\DRIVERS\\HW\\PGUSCD.BAT list',
+            prefix + 'CALL C:\\DRIVERS\\HW\\PGUSCD.BAT list',
         ]
 
     if target == 'picomem':
         return [
             'REM picomem: media "%s"' % path,
             'REM attach VHD/IMG via PicoMEM BIOS; CD: CALL C:\\DRIVERS\\HW\\PMCD.BAT help',
-            'CALL C:\\DRIVERS\\HW\\PMCD.BAT help',
+            prefix + 'CALL C:\\DRIVERS\\HW\\PMCD.BAT help',
         ]
 
     # mister (default)
     drive = DEVICE_DRIVE_LETTER[device]
+
+    # Only optical drives (ide10/ide11) support CHD fallback via CHKDRV on D:.
+    # Floppies (fdd0/fdd1) and HDD bootdisks (ide00/ide01) use raw .img/.ima/.vhd.
+    if device not in ('ide10', 'ide11') or ext.lower() == '.chd':
+        return '{prefix}CALL imgtry {device} {drive} "{path}"'.format(
+            prefix=prefix, device=device, drive=drive, path=path)
+
     chd_path = _derive_chd_path(path)
-
-    if ext.lower() == '.chd':
-        return 'CALL imgtry {device} {drive} "{path}"'.format(
-            device=device, drive=drive, path=path)
-
-    return 'CALL imgtry {device} {drive} "{chd}" "{orig}"'.format(
-        device=device, drive=drive, chd=chd_path, orig=path)
+    return '{prefix}CALL imgtry {device} {drive} "{chd}" "{orig}"'.format(
+        prefix=prefix, device=device, drive=drive, chd=chd_path, orig=path)
 
 
 def apply_r2(line):

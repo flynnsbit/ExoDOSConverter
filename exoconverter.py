@@ -37,9 +37,11 @@ class ExoConverter:
         self.postProcess = postProcess
         self.defaultDosboxConf = dosboxconfv6.loadDosboxConf(os.path.join(scriptDir, 'data', 'dosbox-0.74-default.conf'), dict())
         self.dosboxPureZip = True if 'dosboxPureZip' in self.conversionConf and self.conversionConf['dosboxPureZip'] is True else False
+        self.lastBuildSucceeded = False
 
     # Loops on all games to convert them
     def convertGames(self):
+        self.lastBuildSucceeded = False
         # Pre-checks
         if len(self.games) == 0:
             self.postProcess()
@@ -446,12 +448,19 @@ class ExoConverter:
                             '  <ERROR> ao486 VHD generation failed (frontend pack was still generated)',
                             self.logger.ERROR
                         )
+                        self.lastBuildSucceeded = False
+                    else:
+                        self.lastBuildSucceeded = True
                 else:
                     self.logger.log(
                         '  Some critical errors seems to have happened during process.\n  Skipping MyMenu assembly phase',
                         self.logger.ERROR)
+                    self.lastBuildSucceeded = False
+            else:
+                self.lastBuildSucceeded = True
 
         elif self.conversionType == util.emuelec:
+            self.lastBuildSucceeded = True
             self.logger.log('Post cleaning for ' + self.conversionType)
             # move gamelist downloaded_images, manuals
             if os.path.exists(os.path.join(self.outputDir, 'gamelist.xml')):

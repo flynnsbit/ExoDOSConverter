@@ -105,7 +105,7 @@ If you do not yet have a converter checkout, either:
 | Path | Meaning | How to set |
 |------|---------|------------|
 | **collection** | eXoDOS root containing `eXo/eXoDOS/` | `setup --collection`, `config.toml`, or `EXODOS_COLLECTION` |
-| **dosassets** | Folder with `msdos622/` and/or `freedos/` | `setup --dosassets`, `config.toml`, or `DOSFORGE_DOSASSETS_DIR` |
+| **dosassets** | Folder with `msdos622/`, `freedos/`, and/or `w95/Boot.img` (MS-DOS 7.1) | `setup --dosassets`, `config.toml`, or `DOSFORGE_DOSASSETS_DIR` |
 
 ### Prerequisites (host)
 
@@ -114,7 +114,7 @@ If you do not yet have a converter checkout, either:
 | Python 3.10+ | packcli + converter |
 | Network | First setup / updates (GitHub) |
 | `git` | Clone/pull ExoDOSConverter |
-| Linux `sudo -n` for NBD | Headless VHD create (doctor soft-warns if missing) |
+| Linux `sudo -n` for NBD | Linux only. macOS creates the VHD with mtools and QEMU (no sudo). Needs `qemu`, `mtools`, and `cabextract` on PATH. |
 
 ### User config (`~/.config/mister-pack/config.toml`)
 

@@ -11,6 +11,50 @@ from pathlib import Path
 from packcli.config import converter_root, default_collection, default_dosassets, default_output
 
 
+_DARWIN_VHD_TOOLS = (
+    "qemu-img",
+    "qemu-system-i386",
+    "mformat",
+    "mcopy",
+    "mmd",
+    "mattrib",
+    "cabextract",
+)
+
+
+def _which(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    if sys.platform != "darwin":
+        return None
+    runtime = Path.home() / ".mister-dos-pack"
+    prefixes = (
+        runtime / "prefix" / "bin",
+        runtime / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        Path("/opt/local/bin"),
+        Path.home() / ".local" / "bin",
+    )
+    for directory in prefixes:
+        candidate = directory / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _msdos71_boot_image(root: Path) -> Path | None:
+    """Win95 OSR2 emergency boot disk used to SYS an MS-DOS 7.1 VHD."""
+
+    for sub in ("w95", "msdos71"):
+        for name in ("Boot.img", "BOOT.IMG", "boot.img", "BOOT.IMA"):
+            candidate = root / sub / name
+            if candidate.is_file():
+                return candidate
+    return None
+
+
 def _ok(msg: str) -> None:
     print(f"  OK  {msg}")
 
@@ -112,22 +156,23 @@ def run_doctor() -> int:
         )
         failed += 1
 
-    # dosassets (root must contain msdos622/Disk1.img and/or freedos/)
+    # dosassets (msdos622/Disk1.img, freedos/, and/or w95/Boot.img)
     assets = default_dosassets()
     if assets and Path(assets).is_dir():
         root = Path(assets)
-        # If user pointed at msdos622/, walk up for display
-        if root.name.lower() == "msdos622" and root.parent.is_dir():
+        # If user pointed at a media subfolder, walk up for display
+        if root.name.lower() in ("msdos622", "freedos", "w95", "msdos71") and root.parent.is_dir():
             root = root.parent
         msdos = root / "msdos622"
         disk1 = msdos / "Disk1.img"
         if not disk1.is_file():
             disk1 = msdos / "DISK1.IMG"
         freedos = root / "freedos"
+        boot_img = _msdos71_boot_image(root)
         _ok(f"dosassets: {root}")
         if disk1.is_file():
             _ok(f"msdos622 install disk: {disk1}")
-        elif msdos.is_dir():
+        elif msdos.is_dir() and boot_img is None and not freedos.is_dir():
             _bad(
                 f"msdos622/ present but no Disk1.img under {msdos} "
                 "(dosforge msdos622 boot will fail)"
@@ -135,9 +180,11 @@ def run_doctor() -> int:
             failed += 1
         if freedos.is_dir():
             _ok(f"freedos assets: {freedos}")
-        if not disk1.is_file() and not freedos.is_dir():
+        if boot_img is not None:
+            _ok(f"msdos71 install disk: {boot_img}")
+        if not disk1.is_file() and not freedos.is_dir() and boot_img is None:
             _bad(
-                "no msdos622/Disk1.img or freedos/ under dosassets "
+                "no msdos622/Disk1.img, freedos/, or w95/Boot.img under dosassets "
                 f"(expected sibling of converter: "
                 f"{Path(converter_root()).parent / 'dosforge' / 'dosassets'})"
             )
@@ -153,8 +200,21 @@ def run_doctor() -> int:
     out = default_output()
     _ok(f"default output: {out}")
 
-    # sudo nbd hint
-    if shutil.which("sudo"):
+    # Linux VHD create uses qemu-nbd and wants passwordless sudo.
+    # macOS uses mtools and does not.
+    if sys.platform == "darwin":
+        _ok("macOS VHD create uses mtools (no sudo, no NBD)")
+        missing_tools = [name for name in _DARWIN_VHD_TOOLS if _which(name) is None]
+        if missing_tools:
+            _bad(
+                "missing Mac tools: "
+                + ", ".join(missing_tools)
+                + " — install with: brew install qemu mtools cabextract"
+            )
+            failed += 1
+        else:
+            _ok("qemu, mtools, and cabextract are on PATH")
+    elif shutil.which("sudo"):
         r = subprocess.run(
             ["sudo", "-n", "true"], capture_output=True, timeout=5
         )

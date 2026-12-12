@@ -51,7 +51,7 @@ def render_config_sys(
     lines: List[str] = []
 
     if cap.config_menu and not use_qemm:
-        lines.extend(_config_menu_ms6(cap))
+        lines.extend(_config_menu_ms6(cap, include_qemm=include_qemm))
     elif use_qemm:
         lines.extend(_config_qemm_only(cap))
     else:
@@ -151,7 +151,7 @@ def _config_single_profile(cap: DosCapabilities) -> List[str]:
     return lines
 
 
-def _config_menu_ms6(cap: DosCapabilities) -> List[str]:
+def _config_menu_ms6(cap: DosCapabilities, *, include_qemm: bool = True) -> List[str]:
     """MS-DOS 6+ multi-config: EMM386 default; EXTENDED/CLEAN/QEMM options."""
     lines: List[str] = [
         f"REM pack DOS: {cap.label} ({cap.boot_mode})",
@@ -162,7 +162,8 @@ def _config_menu_ms6(cap: DosCapabilities) -> List[str]:
         "MENUITEM=CLEAN,CLEAN: CD only, boot to prompt.",
     ]
     # QEMM optional profile when pack stages QEMM
-    lines.append("MENUITEM=QEMM,QEMM386: When a game requires QEMM.")
+    if include_qemm:
+        lines.append("MENUITEM=QEMM,QEMM386: When a game requires QEMM.")
     lines.append("MENUCOLOR=15,3")
     lines.append("")
 
@@ -171,6 +172,7 @@ def _config_menu_ms6(cap: DosCapabilities) -> List[str]:
         [
             "[CLEAN]",
             "SET MEMMGR=CLEAN",
+            f"SHELL={cap.command_com} /E:1024 /P",
         ]
     )
     xd = _xcdrom_device(cap, high=False)
@@ -194,6 +196,7 @@ def _config_menu_ms6(cap: DosCapabilities) -> List[str]:
     xd = _xcdrom_device(cap, high=False)
     if xd:
         lines.append(xd.replace("DEVICEHIGH=", "DEVICE="))
+    lines.append(f"SHELL={cap.command_com} /E:1024 /P")
     lines.append("")
 
     # EMM386 — maximum free base memory path
@@ -213,17 +216,20 @@ def _config_menu_ms6(cap: DosCapabilities) -> List[str]:
     xd = _xcdrom_device(cap, high)
     if xd:
         lines.append(xd)
+    lines.append(f"SHELL={cap.command_com} /E:1024 /P")
     lines.append("")
 
     # QEMM profile
-    lines.extend(_qemm_section())
-    lines.append("")
+    if include_qemm:
+        lines.extend(_qemm_section(cap))
+        lines.append("")
     lines.append("[common]")
     lines.extend(_common_tail())
     return lines
 
 
-def _qemm_section() -> List[str]:
+def _qemm_section(cap: Optional[DosCapabilities] = None) -> List[str]:
+    cmd = cap.command_com if cap else r"C:\COMMAND.COM"
     return [
         "[QEMM]",
         "SET MEMMGR=QEMM386",
@@ -233,7 +239,7 @@ def _qemm_section() -> List[str]:
         r"DEVICE=C:\QEMM\DOS-UP.SYS @C:\QEMM\DOS7-UP.DAT",
         r"DEVICE=C:\QEMM\LOADHI.SYS /RF C:\QEMM\QDPMI.SYS SWAPFILE=DPMI.SWP SWAPSIZE=1024",
         r"DEVICE=C:\QEMM\LOADHI.SYS /RF C:\DOS\SETVER.EXE",
-        r"SHELL=C:\QEMM\LOADHI.COM /RF COMMAND.COM /P /E:640",
+        f"SHELL=C:\\QEMM\\LOADHI.COM /RF {cmd} /P /E:1024",
         "DOS=HIGH,UMB",
         r"DEVICE=C:\QEMM\LOADHI.SYS /RF C:\DRIVERS\XCDROM.SYS /D:IDE-CD",
     ]
@@ -243,7 +249,7 @@ def _config_qemm_only(cap: DosCapabilities) -> List[str]:
     lines = [
         f"REM pack DOS: {cap.label} ({cap.boot_mode}) — QEMM for high memory",
     ]
-    lines.extend(_qemm_section())
+    lines.extend(_qemm_section(cap))
     # Drop [QEMM] header for single-profile
     lines = [ln for ln in lines if ln != "[QEMM]"]
     lines.extend(_common_tail())
@@ -302,7 +308,7 @@ def _autoexec_config_branches(cap: DosCapabilities, lh: str) -> List[str]:
         ":QEMM",
         r"IF EXIST C:\DRIVERS\SHSUCDX.COM C:\QEMM\LOADHI /RF C:\DRIVERS\SHSUCDX.COM /D:IDE-CD /L:D /V /C",
         r"IF EXIST C:\DRIVERS\CUTEPACK\CTMOUSE.EXE C:\QEMM\LOADHI /RF C:\DRIVERS\CUTEPACK\CTMOUSE.EXE /O",
-        "GOTO COMMON",
+        "GOTO POSTDRV",
         "",
         ":EXTENDED",
         "CLS",
@@ -357,6 +363,7 @@ def _autoexec_common(
                 "  ", " "
             )
         )
+    lines.append(":POSTDRV")
     if cap.lfn_doslfnm:
         lines.append(
             f"IF EXIST C:\\MYMENU\\UTILS\\DOSLFNM.COM {lh}C:\\MYMENU\\UTILS\\DOSLFNM.COM".replace(
@@ -365,7 +372,15 @@ def _autoexec_common(
         )
     lines.append("CLS")
 
-    if launcher and launcher.lower() not in ("none", "false", "0"):
+    launcher_norm = (launcher or "").strip().lower()
+    if launcher_norm == "single":
+        lines.extend(
+            [
+                r"REM --- Single-game direct boot (keeps game sound menu) ---",
+                r"IF EXIST C:\RUNMENU.BAT CALL C:\RUNMENU.BAT",
+            ]
+        )
+    elif launcher_norm and launcher_norm not in ("none", "false", "0"):
         lines.extend(
             [
                 r"REM --- MyMenu (exit returns to DOS prompt; no remenu loop) ---",
