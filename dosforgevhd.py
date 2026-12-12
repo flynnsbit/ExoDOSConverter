@@ -586,13 +586,13 @@ class DosforgeVhdBuilder:
 
     @staticmethod
     def _dirHasBootImage(path):
-        """Return True if path contains a floppy/boot disk image (not just readme.txt)."""
+        """Return True if path contains a floppy/boot disk image or FreeDOS KERNEL.SYS."""
         if not os.path.isdir(path):
             return False
         try:
             for entry in os.listdir(path):
                 lower = entry.lower()
-                if lower.endswith(('.img', '.ima', '.vhd', '.zip', '.7z', '.cab')):
+                if lower == 'kernel.sys' or lower.endswith(('.img', '.ima', '.vhd', '.zip', '.7z', '.cab')):
                     full = os.path.join(path, entry)
                     if os.path.isfile(full) and os.path.getsize(full) > 0:
                         return True

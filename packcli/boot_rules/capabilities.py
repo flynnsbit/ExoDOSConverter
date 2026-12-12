@@ -222,14 +222,15 @@ def _build_table() -> Dict[str, DosCapabilities]:
         "pcdos5", menu=False, label="PC-DOS 5"
     )
 
-    # FreeDOS — JEMM/HIMEMX when present under DRIVERS or FDOS
+    # FreeDOS — JEMMEX (from boot-c C:\DRIVERS\JEMM386\JEMMEX.EXE) provides XMS + EMS + UMB
+    # in one driver; dosforge installs COMMAND.COM at C:\COMMAND.COM.
     t["freedos"] = DosCapabilities(
         boot_mode="freedos",
         config_menu=False,
-        himem=True,
-        himem_path=r"C:\FDOS\BIN\HIMEMX.EXE",
-        ems_provider="jemm386",
-        emm_path=r"C:\DRIVERS\JEMM386\JEMM386.EXE",
+        himem=False,
+        himem_path="",
+        ems_provider="jemmex",
+        emm_path=r"C:\DRIVERS\JEMM386\JEMMEX.EXE",
         devicehigh=True,
         loadhigh=True,
         dos_high=True,
@@ -237,7 +238,7 @@ def _build_table() -> Dict[str, DosCapabilities]:
         setver=False,
         setver_path="",
         qemm_for_high=False,
-        command_com=r"C:\FDOS\BIN\COMMAND.COM",
+        command_com=r"C:\COMMAND.COM",
         path_dirs=(
             "C:\\",
             "C:\\FDOS",

@@ -84,6 +84,16 @@ def test_msdos71_config_respects_include_qemm_false():
     assert "MENUITEM=QEMM" not in cfg
 
 
+def test_freedos_uses_jemmex_and_root_command_com():
+    cfg_b, aut_b = render_boot_files("freedos", audio="sb", launcher="single")
+    cfg = cfg_b.decode("ascii")
+    aut = aut_b.decode("ascii")
+    assert r"DEVICE=C:\DRIVERS\JEMM386\JEMMEX.EXE" in cfg
+    assert r"HIMEMX.EXE" not in cfg
+    assert r"SHELL=C:\COMMAND.COM /E:1024 /P" in cfg
+    assert r"IF EXIST C:\RUNMENU.BAT CALL C:\RUNMENU.BAT" in aut
+
+
 def test_resolve_dosassets_msdos71_prefers_w95_with_boot_img(tmp_path: Path):
     assets = tmp_path / "dosassets"
     (assets / "msdos71").mkdir(parents=True)

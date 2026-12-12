@@ -92,8 +92,8 @@ def _himem_line(cap: DosCapabilities) -> Optional[str]:
 def _ems_line(cap: DosCapabilities) -> Optional[str]:
     if cap.ems_provider in ("none", "qemm_only") or not cap.emm_path:
         return None
-    if cap.ems_provider == "jemm386":
-        # JEMM386: provide UMBs; MAX= for EMS pages optional
+    if cap.ems_provider in ("jemm386", "jemmex"):
+        # JEMM386 / JEMMEX: provide UMBs + EMS (and XMS for JEMMEX)
         return f"DEVICE={cap.emm_path}"
     # MS EMM386: AUTO RAM → EMS + UMBs (max conventional after DOS=HIGH,UMB)
     return f"DEVICE={cap.emm_path} AUTO RAM"
