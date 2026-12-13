@@ -111,3 +111,21 @@ def test_write_readme_ans_swaps_primary_and_secondary(tmp_path: Path):
     meta_r2 = (meta_dir / "README2.ANS").read_bytes()
     assert meta_r1 == art_r2
     assert meta_r2 == art_r1
+
+
+def test_move_finished_pack_finds_nested_build_output_dir(tmp_path: Path):
+    from packcli.build import _move_finished_pack
+
+    work = tmp_path / "work"
+    nested = work / "DOS_Pack" / "ao486" / "DOS_Pack"
+    nested.mkdir(parents=True)
+    (nested / "DOS_Pack.vhd").write_bytes(b"vhd")
+    # Staging hidden dirs must be ignored
+    staging = work / ".edc-staging" / "ao486" / "ignored"
+    staging.mkdir(parents=True)
+
+    final_ao486 = tmp_path / "out" / "ao486"
+    moved = _move_finished_pack(work, final_ao486)
+    assert len(moved) == 1
+    assert moved[0] == final_ao486 / "DOS_Pack"
+    assert (final_ao486 / "DOS_Pack" / "DOS_Pack.vhd").read_bytes() == b"vhd"

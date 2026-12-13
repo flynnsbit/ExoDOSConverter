@@ -13,22 +13,40 @@ from packcli.config import converter_root
 from packcli.recipe import PackRecipe, load_recipe
 
 
-def _move_finished_pack(work_ao486: Path, final_ao486: Path) -> list[Path]:
-    """Move finished pack folder(s) from per-build work/ao486 into output/ao486."""
+def _find_work_ao486_dirs(work_dir: Path) -> list[Path]:
+    """Locate ao486 output directories inside per-build work_dir.
+
+    ExoAppState creates a unique build subdir ``work_dir/<buildName>/ao486``
+    (or legacy ``work_dir/ao486``). Skip internal staging dirs (``.edc-staging``).
+    """
+    candidates: list[Path] = []
+    direct = work_dir / "ao486"
+    if direct.is_dir():
+        candidates.append(direct)
+    for child in sorted(work_dir.iterdir()):
+        if not child.is_dir() or child.name.startswith(".") or child.name == "ao486":
+            continue
+        nested = child / "ao486"
+        if nested.is_dir():
+            candidates.append(nested)
+    return candidates
+
+
+def _move_finished_pack(work_dir: Path, final_ao486: Path) -> list[Path]:
+    """Move finished pack folder(s) from per-build work_dir into output/ao486."""
     final_ao486.mkdir(parents=True, exist_ok=True)
     moved: list[Path] = []
-    if not work_ao486.is_dir():
-        return moved
-    for entry in sorted(work_ao486.iterdir()):
-        if not entry.is_dir():
-            continue
-        dest = final_ao486 / entry.name
-        idx = 2
-        while dest.exists():
-            dest = final_ao486 / f"{entry.name}-{idx}"
-            idx += 1
-        shutil.move(str(entry), str(dest))
-        moved.append(dest)
+    for work_ao486 in _find_work_ao486_dirs(work_dir):
+        for entry in sorted(work_ao486.iterdir()):
+            if not entry.is_dir():
+                continue
+            dest = final_ao486 / entry.name
+            idx = 2
+            while dest.exists():
+                dest = final_ao486 / f"{entry.name}-{idx}"
+                idx += 1
+            shutil.move(str(entry), str(dest))
+            moved.append(dest)
     return moved
 
 
@@ -171,7 +189,7 @@ def build_from_recipe(recipe: PackRecipe) -> int:
         moved_dirs: list[Path] = []
         if ok:
             moved_dirs = _move_finished_pack(
-                Path(work_dir) / "ao486", Path(out_root) / "ao486"
+                Path(work_dir), Path(out_root) / "ao486"
             )
             if not moved_dirs:
                 print(
