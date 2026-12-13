@@ -84,6 +84,7 @@ def build_from_recipe(recipe: PackRecipe) -> int:
         state.setValue(
             "misterGenerateReadmeAns", "true" if recipe.generate_readme_ans else "false"
         )
+        state.setValue("misterReadmePreviewStyle", recipe.readme_preview_style)
         state.setValue("misterIncludeQemm", "true" if recipe.include_qemm else "false")
         state.setValue("misterPreferGus", "true" if recipe.prefer_gus else "false")
         state.setValue("misterTarget", recipe.target)
@@ -101,6 +102,7 @@ def build_from_recipe(recipe: PackRecipe) -> int:
         print("  target:    ", recipe.target, flush=True)
         print("  audio:     ", recipe.audio, "prefer_gus=", recipe.prefer_gus, flush=True)
         print("  dos/boot:  ", recipe.boot, flush=True)
+        print("  preview:   ", recipe.readme_preview_style if recipe.generate_readme_ans else "disabled", flush=True)
         print(
             "  dosforge:  ",
             dosforgevhd.DosforgeVhdBuilder.isAvailable({}),
@@ -140,6 +142,7 @@ def build_from_recipe(recipe: PackRecipe) -> int:
             conf["misterGenerateReadmeAns"] = (
                 "true" if recipe.generate_readme_ans else "false"
             )
+            conf["misterReadmePreviewStyle"] = recipe.readme_preview_style
             conf["misterIncludeQemm"] = "true" if recipe.include_qemm else "false"
             conf["misterPreferGus"] = "true" if recipe.prefer_gus else "false"
             conf["misterAudio"] = recipe.audio  # sb | gus → AUTOEXEC audio block

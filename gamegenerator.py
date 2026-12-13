@@ -324,15 +324,21 @@ class GameGenerator:
         autorunBat.write('call 1_Start.bat\n')
         autorunBat.close()
 
-        # MyMenu preview card (A8 / Phase D3a). Optional conf gate.
+        # MyMenu preview card (A8 / Phase D3a + 90s ANSI Art mode). Optional conf gate.
         generateReadme = str(
             self.conversionConf.get('misterGenerateReadmeAns', 'true')
         ).strip().lower()
         if generateReadme not in ('0', 'false', 'no', 'off'):
             try:
                 import mistereadmeans
+                previewStyle = str(
+                    self.conversionConf.get('misterReadmePreviewStyle', 'art')
+                ).strip().lower()
                 mistereadmeans.write_readme_ans(
-                    targetGameOutputDir, self.metadata, logger=self.logger
+                    targetGameOutputDir,
+                    self.metadata,
+                    logger=self.logger,
+                    preview_style=previewStyle,
                 )
             except Exception as exc:
                 self.logger.log(

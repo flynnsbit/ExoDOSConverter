@@ -37,6 +37,9 @@ class PackRecipe:
     pminit_gus: bool = False
     long_game_folder: bool = True
     generate_readme_ans: bool = True
+    # "art" (stylized 90s ANSI art in README.ANS, full metadata in README2.ANS)
+    # or "metadata" (metadata card in README.ANS, 90s art in README2.ANS).
+    readme_preview_style: str = "art"
     # None keeps the historical 64 MiB save buffer. 10 means add 10% of
     # the staged game bytes on top of that.
     save_buffer_percent: Optional[int] = None
@@ -59,6 +62,7 @@ class PackRecipe:
             pminit_gus=bool(self.pminit_gus),
             long_game_folder=bool(self.long_game_folder),
             generate_readme_ans=bool(self.generate_readme_ans),
+            readme_preview_style=_normalize_preview_style(self.readme_preview_style),
             save_buffer_percent=self.save_buffer_percent,
         )
         # Always stage both trees for portability across hardware.
@@ -84,6 +88,13 @@ def _as_optional_percent(val: Any) -> Optional[int]:
     if number <= 0:
         return None
     return number
+
+
+def _normalize_preview_style(val: Any) -> str:
+    s = str(val or "art").strip().lower()
+    if s in ("metadata", "meta", "text", "card", "info"):
+        return "metadata"
+    return "art"
 
 
 def _as_bool(val: Any, default: bool = False) -> bool:
@@ -149,6 +160,9 @@ def load_recipe(path: str | Path) -> PackRecipe:
         pminit_gus=_as_bool(opts.get("pminit_gus")),
         long_game_folder=_as_bool(opts.get("long_game_folder"), True),
         generate_readme_ans=_as_bool(opts.get("generate_readme_ans"), True),
+        readme_preview_style=_normalize_preview_style(
+            opts.get("readme_preview_style", data.get("readme_preview_style", "art"))
+        ),
         save_buffer_percent=_as_optional_percent(
             opts.get("save_buffer_percent", data.get("save_buffer_percent"))
         ),

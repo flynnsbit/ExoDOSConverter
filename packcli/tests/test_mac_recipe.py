@@ -55,7 +55,59 @@ def test_unset_percent_does_not_change_mib_top_up():
 
 
 def test_percent_adds_staged_headroom_on_top_of_mib():
-    builtin = 50 * 1024 * 1024
     staged = 200 * 1024 * 1024
+    builtin = 50 * 1024 * 1024
     extra = extra_save_bytes(staged, 64, 10, builtin)
     assert extra == 14 * 1024 * 1024 + int(staged * 10 / 100)
+
+
+def test_readme_preview_style_yaml_roundtrip(tmp_path: Path):
+    path_art = tmp_path / "art.yaml"
+    path_art.write_text(
+        "name: ArtPack\ngames:\n  - DOOM (1993)\noptions:\n  readme_preview_style: art\n",
+        encoding="utf-8",
+    )
+    assert load_recipe(path_art).readme_preview_style == "art"
+
+    path_meta = tmp_path / "meta.yaml"
+    path_meta.write_text(
+        "name: MetaPack\ngames:\n  - DOOM (1993)\noptions:\n  readme_preview_style: metadata\n",
+        encoding="utf-8",
+    )
+    assert load_recipe(path_meta).readme_preview_style == "metadata"
+
+
+def test_write_readme_ans_swaps_primary_and_secondary(tmp_path: Path):
+    from types import SimpleNamespace
+    import mistereadmeans
+
+    meta = SimpleNamespace(
+        dosname="wcpriv",
+        name="Wing Commander: Privateer",
+        year="1993",
+        genres=["Simulation", "Space"],
+        developer="Origin Systems",
+        publisher="Electronic Arts",
+        desc="Explore the Gemini Sector as a freelance mercenary pilot.",
+        source="Commercial",
+        maxplayers="1",
+        playmode="Single Player",
+        series="Wing Commander; Playlist: Roland MT-32",
+    )
+
+    art_dir = tmp_path / "art_mode"
+    art_dir.mkdir()
+    assert mistereadmeans.write_readme_ans(str(art_dir), meta, preview_style="art")
+    art_r1 = (art_dir / "README.ANS").read_bytes()
+    art_r2 = (art_dir / "README2.ANS").read_bytes()
+    assert b"\x1b[" in art_r1 and b"\x1b[" in art_r2
+    assert b"MT-32" in art_r1  # 90s art layout includes audio spec block
+    assert b"\xc9" in art_r2   # CP437 '╔' double-box metadata card in README2.ANS
+
+    meta_dir = tmp_path / "meta_mode"
+    meta_dir.mkdir()
+    assert mistereadmeans.write_readme_ans(str(meta_dir), meta, preview_style="metadata")
+    meta_r1 = (meta_dir / "README.ANS").read_bytes()
+    meta_r2 = (meta_dir / "README2.ANS").read_bytes()
+    assert meta_r1 == art_r2
+    assert meta_r2 == art_r1
