@@ -113,6 +113,42 @@ def test_resolve_dosassets_msdos71_prefers_w95_with_boot_img(tmp_path: Path):
     assert mode_path == str(assets / "w95")
 
 
+def test_resolve_dosassets_msdos71_direct_osr2_folder(tmp_path: Path):
+    osr2 = tmp_path / "Microsoft Windows 95B (4.00.1111.osr2) (3.5)"
+    osr2.mkdir(parents=True)
+    (osr2 / "Boot.img").write_bytes(b"\x00" * 1474560)
+    (osr2 / "Disk01.img").write_bytes(b"\x00" * 1474560)
+
+    builder = dosforgevhd.DosforgeVhdBuilder(
+        str(tmp_path),
+        str(tmp_path / "out"),
+        "eXoDOS v6",
+        _DummyLogger(),
+        {"misterDosforgeBootAssets": str(osr2)},
+    )
+    root, mode_path = builder._resolveDosassetsForBootMode("msdos71")
+    assert root == str(osr2)
+    assert mode_path == str(osr2)
+
+
+def test_resolve_dosassets_msdos71_direct_boot_img_file(tmp_path: Path):
+    osr2 = tmp_path / "Win95OSR2"
+    osr2.mkdir(parents=True)
+    boot_img = osr2 / "Boot.img"
+    boot_img.write_bytes(b"\x00" * 1474560)
+
+    builder = dosforgevhd.DosforgeVhdBuilder(
+        str(tmp_path),
+        str(tmp_path / "out"),
+        "eXoDOS v6",
+        _DummyLogger(),
+        {"misterDosforgeBootAssets": str(boot_img)},
+    )
+    root, mode_path = builder._resolveDosassetsForBootMode("msdos71")
+    assert root == str(osr2)
+    assert mode_path == str(osr2)
+
+
 def test_doom_sound_menu_and_d_drive_conversion(tmp_path: Path):
     out_dir = tmp_path / "out"
     game_dir = out_dir / "DOOM.pc"

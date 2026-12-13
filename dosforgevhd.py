@@ -552,28 +552,37 @@ class DosforgeVhdBuilder:
         )
 
         def _normalize_root(path):
-            """Accept either dosassets root or a mode subdir (…/msdos622)."""
+            """Accept dosassets root, a mode subdir (…/msdos622, …/w95), or a direct boot image file."""
             path = os.path.normpath(os.path.abspath(path))
+            if os.path.isfile(path):
+                lower = os.path.basename(path).lower()
+                if lower == 'kernel.sys' or lower.endswith(
+                    ('.img', '.ima', '.vhd', '.zip', '.7z', '.cab')
+                ):
+                    path = os.path.dirname(path)
+                else:
+                    return None
             if not os.path.isdir(path):
                 return None
             base = os.path.basename(path).lower()
-            # User pointed at msdos622/ or freedos/ directly
-            if base in self._BOOT_MODE_ASSET_SUBDIR.values():
+            # User pointed at msdos622/, freedos/, or w95/ directly
+            known_mode_dirs = set(self._BOOT_MODE_ASSET_SUBDIR.values()) | {'w95'}
+            if base in known_mode_dirs:
                 parent = os.path.dirname(path)
-                if os.path.basename(parent).lower() == 'dosassets' or os.path.isdir(
-                    os.path.join(parent, 'freedos')
-                ) or os.path.isdir(os.path.join(parent, 'msdos622')):
+                other_siblings = {'freedos', 'msdos622', 'msdos71', 'w95'} - {base}
+                if os.path.basename(parent).lower() == 'dosassets' or any(
+                    os.path.isdir(os.path.join(parent, sib)) for sib in other_siblings
+                ):
                     return parent
-                # Still usable as a single-mode tree; treat parent as root if it
-                # looks like a collection of version dirs, else return parent.
-                return parent if os.path.isdir(parent) else path
+                # Standalone mode directory (e.g. ~/Downloads/w95): keep path itself.
+                return path
             # Looks like dosassets root if it has known subdirs or readme
-            for sub in ('msdos622', 'freedos', 'msdos71', 'msdos5'):
+            for sub in ('msdos622', 'freedos', 'msdos71', 'w95', 'msdos5'):
                 if os.path.isdir(os.path.join(path, sub)):
                     return path
             if os.path.isfile(os.path.join(path, 'readme.txt')):
                 return path
-            # Accept any existing dir as last resort
+            # Accept any existing dir as last resort (e.g. extracted Win95 OSR2 floppy set)
             return path
 
         for c in candidates:
@@ -618,13 +627,32 @@ class DosforgeVhdBuilder:
                 candidate = os.path.join(root, sub)
                 if self._dirHasBootImage(candidate):
                     return root, candidate
-            # Neither subdir has an image; let dosforge resolve via DOSFORGE_DOSASSETS_DIR.
+            # User pointed directly at a folder containing Boot.img / Disk*.img
+            # (e.g. extracted "Microsoft Windows 95B (4.00.1111.osr2) (3.5)").
+            if self._dirHasBootImage(root):
+                return root, root
+            # Also check one level down for an extracted Win95 / OSR2 / DOS 7.1 folder.
+            try:
+                for entry in sorted(os.listdir(root)):
+                    lower = entry.lower()
+                    if any(
+                        tok in lower
+                        for tok in ('w95', 'win95', 'windows 95', 'osr2', 'msdos71', 'dos71')
+                    ):
+                        candidate = os.path.join(root, entry)
+                        if self._dirHasBootImage(candidate):
+                            return root, candidate
+            except OSError:
+                pass
+            # Neither subdir nor root has an image; let dosforge resolve via DOSFORGE_DOSASSETS_DIR.
             return root, None
         sub = self._BOOT_MODE_ASSET_SUBDIR.get(mode)
         if sub:
             modePath = os.path.join(root, sub)
             if self._dirHasBootImage(modePath):
                 return root, modePath
+            if self._dirHasBootImage(root):
+                return root, root
             if os.path.isdir(modePath):
                 return root, modePath
         # Mode subdir missing: pass root and hope, or freedos fallback
