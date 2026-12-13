@@ -1682,9 +1682,32 @@ def paint_image_bytes_to_canvas(
         left = (im.width - new_w) // 2
         im = im.crop((left, 0, left + new_w, im.height))
     else:
-        new_h = int(im.width / dst_ratio)
-        top = (im.height - new_h) // 2
-        im = im.crop((0, top, im.width, top + new_h))
+        # Check if the portrait image has dark/vignette left & right borders (e.g., isolated emblem/sigil like Quake).
+        # For dark-bordered portraits on wide 80x24 canvases, pad left/right with pitch black instead of
+        # center-cropping away 55% of the emblem's top & bottom!
+        probe_px = im.load()
+        step_y = max(1, im.height // 48)
+        border_total = 0
+        border_dark = 0
+        for py in range(0, im.height, step_y):
+            for px_x in (0, 1, im.width - 2, im.width - 1):
+                r, g, b = probe_px[px_x, py]
+                border_total += 1
+                if r < 42 and g < 42 and b < 42:
+                    border_dark += 1
+        dark_border_ratio = border_dark / float(max(1, border_total))
+
+        if src_ratio < dst_ratio * 0.85 and dark_border_ratio >= 0.80:
+            # Preserve the full emblem height cleanly (at most 6% bottom trim), seamlessly padded on black!
+            canvas_w = int(round(im.height * dst_ratio))
+            if canvas_w > im.width:
+                padded = Image.new("RGB", (canvas_w, im.height), (0, 0, 0))
+                padded.paste(im, ((canvas_w - im.width) // 2, 0))
+                im = padded
+        else:
+            new_h = int(im.width / dst_ratio)
+            top = (im.height - new_h) // 2
+            im = im.crop((0, top, im.width, top + new_h))
 
     small = im.resize((tw, th), Image.Resampling.LANCZOS)
     px = small.load()
