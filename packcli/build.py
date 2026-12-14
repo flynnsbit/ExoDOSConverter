@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import shutil
 import sys
@@ -11,6 +12,60 @@ from pathlib import Path
 
 from packcli.config import converter_root
 from packcli.recipe import PackRecipe, load_recipe
+
+
+def _supports_byte_range_locks(directory: Path) -> bool:
+    """Return True if POSIX fcntl byte-range locks (required by qemu-img) work here."""
+    probe = directory / f".lock-probe-{os.getpid()}"
+    try:
+        with open(probe, "wb") as fh:
+            fh.write(b"\x00" * 128)
+            fh.flush()
+            fcntl.lockf(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 101)
+            fcntl.lockf(fh.fileno(), fcntl.LOCK_UN, 1, 101)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+
+
+def _choose_work_parent(out_root: str) -> tuple[str, bool]:
+    """Choose where to place per-build intermediate staging (.work/).
+
+    Always stage on fast local SSD when ``out_root`` is on an external/network
+    volume (``/Volumes/...`` on macOS) or on a filesystem that lacks POSIX
+    byte-range locks (e.g. SMB shares where ``qemu-img`` fails with
+    ``Failed to lock byte 101: Operation not supported``).
+    Returns ``(work_parent_dir, is_external_local_staging)``.
+    """
+    env_override = (os.environ.get("MISTER_WORK_DIR") or "").strip()
+    if env_override:
+        os.makedirs(env_override, exist_ok=True)
+        return env_override, True
+
+    resolved = os.path.abspath(out_root)
+    is_mounted_volume = sys.platform == "darwin" and (
+        resolved == "/Volumes" or resolved.startswith("/Volumes/")
+    )
+    if not is_mounted_volume:
+        local_work = os.path.join(resolved, ".work")
+        try:
+            os.makedirs(local_work, exist_ok=True)
+            if _supports_byte_range_locks(Path(local_work)):
+                return local_work, False
+        except OSError:
+            pass
+
+    if sys.platform == "darwin":
+        ssd_work = os.path.expanduser("~/Library/Caches/MisterDOSPack/work")
+    else:
+        ssd_work = os.path.join(tempfile.gettempdir(), "mister-dos-pack-work")
+    os.makedirs(ssd_work, exist_ok=True)
+    return ssd_work, True
 
 
 def _find_work_ao486_dirs(work_dir: Path) -> list[Path]:
@@ -72,11 +127,10 @@ def build_from_recipe(recipe: PackRecipe) -> int:
     out_root = os.path.abspath(recipe.output)
     os.makedirs(out_root, exist_ok=True)
 
-    # Isolate per-build intermediate staging (games/, mymenu/, manuals/, selection.sel)
-    # inside out_root/.work/<tmp> so repeated builds in the same Output folder never
-    # collide with ExoConverter's hasMisterPack() check or clutter the output folder.
-    work_parent = os.path.join(out_root, ".work")
-    os.makedirs(work_parent, exist_ok=True)
+    # Isolate per-build intermediate staging (games/, mymenu/, manuals/, selection.sel).
+    # Stage on fast local SSD whenever output is on a NAS/external /Volumes/ mount
+    # or lacks POSIX byte-range locks (required by qemu-img).
+    work_parent, staged_on_local_ssd = _choose_work_parent(out_root)
     work_dir = tempfile.mkdtemp(prefix="pack-", dir=work_parent)
 
     try:
@@ -116,6 +170,8 @@ def build_from_recipe(recipe: PackRecipe) -> int:
         print("  name:      ", recipe.name, flush=True)
         print("  collection:", recipe.collection, flush=True)
         print("  output:    ", out_root, flush=True)
+        if staged_on_local_ssd:
+            print("  staging:   ", work_dir, "(local SSD for speed & VHD locking)", flush=True)
         print("  games:     ", len(recipe.games), flush=True)
         print("  target:    ", recipe.target, flush=True)
         print("  audio:     ", recipe.audio, "prefer_gus=", recipe.prefer_gus, flush=True)
@@ -188,8 +244,14 @@ def build_from_recipe(recipe: PackRecipe) -> int:
         elapsed = (time.time() - t0) / 60.0
         moved_dirs: list[Path] = []
         if ok:
+            final_ao486 = Path(out_root) / "ao486"
+            if staged_on_local_ssd:
+                print(
+                    f"Copying finished pack to {final_ao486} (this may take a few minutes over network)…",
+                    flush=True,
+                )
             moved_dirs = _move_finished_pack(
-                Path(work_dir), Path(out_root) / "ao486"
+                Path(work_dir), final_ao486
             )
             if not moved_dirs:
                 print(

@@ -129,3 +129,26 @@ def test_move_finished_pack_finds_nested_build_output_dir(tmp_path: Path):
     assert len(moved) == 1
     assert moved[0] == final_ao486 / "DOS_Pack"
     assert (final_ao486 / "DOS_Pack" / "DOS_Pack.vhd").read_bytes() == b"vhd"
+
+
+def test_choose_work_parent_uses_local_ssd_for_volumes_mount(tmp_path: Path):
+    import os
+    import sys
+    from packcli.build import _choose_work_parent
+
+    old = os.environ.pop("MISTER_WORK_DIR", None)
+    try:
+        local_dir, is_local_ssd = _choose_work_parent(str(tmp_path))
+        assert is_local_ssd is False
+        assert local_dir == str(tmp_path / ".work")
+
+        if sys.platform == "darwin":
+            os.environ["MISTER_WORK_DIR"] = str(tmp_path / "ssd-cache")
+            vol_dir, is_ssd = _choose_work_parent("/Volumes/_Roms/games/Z486")
+            assert is_ssd is True
+            assert vol_dir == str(tmp_path / "ssd-cache")
+    finally:
+        if old is None:
+            os.environ.pop("MISTER_WORK_DIR", None)
+        else:
+            os.environ["MISTER_WORK_DIR"] = old
