@@ -164,12 +164,12 @@ def test_fullscreen_ansi_recipe_and_mymenu_ini_patch(tmp_path: Path):
         "  - Quake (1996)\n"
         "options:\n"
         "  fullscreen_ansi: true\n"
-        "  overlay_delay: 2\n",
+        "  overlay_delay: 1.5\n",
         encoding="utf-8",
     )
     loaded = load_recipe(recipe_file)
     assert loaded.fullscreen_ansi is True
-    assert loaded.overlay_delay == 2
+    assert loaded.overlay_delay == 1.5
 
     import ao486vhd
     from logger import Logger
@@ -186,12 +186,12 @@ def test_fullscreen_ansi_recipe_and_mymenu_ini_patch(tmp_path: Path):
         str(tmp_path),
         "eXoDOS v6",
         Logger(),
-        {"misterFullscreenAnsi": "true", "misterOverlayDelay": "2"},
+        {"misterFullscreenAnsi": "true", "misterOverlayDelay": "1.5"},
     )
     builder.__patchMyMenuPayload__(str(mymenu_dir))
     patched = (mymenu_dir / "MYMENU.INI").read_text(encoding="latin-1")
     assert "FULLSCREENANSI=T" in patched
-    assert "OVERLAYDELAY=2" in patched
+    assert "OVERLAYDELAY=1.5" in patched
     assert patched.count("FULLSCREENANSI=") == 1
     assert "LFN=T" in patched
     assert "DOLISTDRV=C" in patched
