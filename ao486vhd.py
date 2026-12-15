@@ -187,6 +187,38 @@ class Ao486VhdBuilder:
                 shutil.rmtree(destinationPath)
             shutil.move(sourcePath, destinationPath)
 
+    def _stageDirectory(self, sourceFolder, destFolder):
+        """Move or CoW-clone a directory into VHD staging to avoid multi-GB redundant copies.
+
+        When ``misterMoveToStaging`` is enabled (ephemeral work dirs that are deleted
+        right after the VHD finishes), an O(1) ``os.rename`` avoids copying gigabytes
+        of game data a second time. Otherwise on macOS APFS, ``cp -cR`` performs an
+        instant copy-on-write clone while leaving ``sourceFolder`` intact.
+        """
+        moveMode = str(self.conversionConf.get('misterMoveToStaging', 'false')).strip().lower() in (
+            '1', 'true', 'yes', 'on'
+        )
+        if moveMode:
+            try:
+                os.rename(sourceFolder, destFolder)
+                return
+            except OSError:
+                pass
+        if os.name == 'posix' and os.uname().sysname == 'Darwin':
+            try:
+                res = subprocess.run(
+                    ['cp', '-cR', sourceFolder, destFolder],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if res.returncode == 0 and os.path.isdir(destFolder):
+                    return
+                if os.path.exists(destFolder):
+                    shutil.rmtree(destFolder, ignore_errors=True)
+            except OSError:
+                pass
+        shutil.copytree(sourceFolder, destFolder)
+
     def __buildStagingTree__(self, stagingRoot, gameFolders, mode):
         gamesSourceDir = os.path.join(self.outputDir, 'games')
         gamesDestDir = os.path.join(stagingRoot, 'GAMES')
@@ -206,14 +238,14 @@ class Ao486VhdBuilder:
                         % (gameFolder, destName)
                     )
             destFolder = os.path.join(gamesDestDir, destName)
-            shutil.copytree(sourceFolder, destFolder)
+            self._stageDirectory(sourceFolder, destFolder)
             stagedFolders.append(destName)
 
         mymenuSourceDir = os.path.join(self.outputDir, 'mymenu')
         if not os.path.isdir(mymenuSourceDir):
             raise RuntimeError('mymenu/ folder is missing, cannot build ao486 VHD')
         mymenuDestDir = os.path.join(stagingRoot, 'MYMENU')
-        shutil.copytree(mymenuSourceDir, mymenuDestDir)
+        self._stageDirectory(mymenuSourceDir, mymenuDestDir)
         if mode == 'multi':
             self.__patchMyMenuPayload__(mymenuDestDir)
 

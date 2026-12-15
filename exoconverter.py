@@ -1,7 +1,9 @@
 import os
 import shutil
+import subprocess
 import sys
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from metadatahandler import MetadataHandler
 from keyb2joypad import Keyb2Joypad
 import util
@@ -38,6 +40,24 @@ class ExoConverter:
         self.defaultDosboxConf = dosboxconfv6.loadDosboxConf(os.path.join(scriptDir, 'data', 'dosbox-0.74-default.conf'), dict())
         self.dosboxPureZip = True if 'dosboxPureZip' in self.conversionConf and self.conversionConf['dosboxPureZip'] is True else False
         self.lastBuildSucceeded = False
+        self._unzipBin = shutil.which('unzip')
+
+    def _isFastMisterMode(self):
+        if self.conversionType != util.mister:
+            return False
+        flag = str(self.conversionConf.get('misterFastBuild', 'true')).strip().lower()
+        return flag not in ('0', 'false', 'no', 'off')
+
+    def _resolveParallelWorkers(self):
+        raw = self.conversionConf.get('parallelWorkers')
+        if raw is not None and str(raw).strip() != '':
+            try:
+                return max(1, int(str(raw).strip()))
+            except ValueError:
+                pass
+        if self._isFastMisterMode() and not self.conversionConf.get('downloadOnDemand'):
+            return min(max(1, os.cpu_count() or 4), 8)
+        return 1
 
     # Loops on all games to convert them
     def convertGames(self):
@@ -51,35 +71,65 @@ class ExoConverter:
             self.postProcess()
             return
 
+        fastMister = self._isFastMisterMode()
+
         self.logger.log("Loading metadatas...")
-        self.metadataHandler.parseXmlMetadata()
-        if not os.path.exists(os.path.join(self.outputDir, 'downloaded_images')):
-            os.mkdir(os.path.join(self.outputDir, 'downloaded_images'))
-        if not os.path.exists(os.path.join(self.outputDir, 'manuals')):
-            os.mkdir(os.path.join(self.outputDir, 'manuals'))
+        if fastMister:
+            self.metadataHandler.parseXmlMetadata(targetGames=self.games, skipPics=True)
+        else:
+            self.metadataHandler.parseXmlMetadata()
+            os.makedirs(os.path.join(self.outputDir, 'downloaded_images'), exist_ok=True)
+            os.makedirs(os.path.join(self.outputDir, 'manuals'), exist_ok=True)
+            self.logger.log("Loading keyb2joypad configurations")
+            self.keyb2joypad.load()
+            self.logger.log("")
 
-        self.logger.log("Loading keyb2joypad configurations")
-        self.keyb2joypad.load()
-        self.logger.log("")
+        gamelist = None if fastMister else self.metadataHandler.initXml(self.outputDir)
 
-        gamelist = self.metadataHandler.initXml(self.outputDir)
-
-        count = 1
         total = len(self.games)
         errors = dict()
+        workers = self._resolveParallelWorkers() if total > 1 else 1
 
-        for game in self.games:
-            try:
-                self.__convertGame__(game, gamelist, total, count)
-            except:
-                self.logger.log('  Error %s while converting game %s\n\n' % (sys.exc_info()[0], game),
-                                self.logger.ERROR)
-                excInfo = traceback.format_exc()
-                errors[game] = excInfo
+        if workers > 1 and fastMister:
+            self.logger.log("Converting %i games in parallel (%i workers)..." % (total, workers))
+            # Pre-create shared output directories to avoid per-thread mkdir contention
+            os.makedirs(os.path.join(self.outputDir, 'games'), exist_ok=True)
 
-            count = count + 1
+            def _worker(idx_game):
+                idx, g = idx_game
+                self.__convertGame__(g, None, total, idx, skipFrontendAssets=True)
+                return g
 
-        self.metadataHandler.writeXml(self.outputDir, gamelist)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(_worker, (idx, game)): game
+                    for idx, game in enumerate(self.games, start=1)
+                }
+                for fut in as_completed(future_map):
+                    game = future_map[fut]
+                    try:
+                        fut.result()
+                    except Exception:
+                        self.logger.log(
+                            '  Error %s while converting game %s\n\n' % (sys.exc_info()[0], game),
+                            self.logger.ERROR,
+                        )
+                        errors[game] = traceback.format_exc()
+        else:
+            count = 1
+            for game in self.games:
+                try:
+                    self.__convertGame__(game, gamelist, total, count, skipFrontendAssets=fastMister)
+                except Exception:
+                    self.logger.log('  Error %s while converting game %s\n\n' % (sys.exc_info()[0], game),
+                                    self.logger.ERROR)
+                    excInfo = traceback.format_exc()
+                    errors[game] = excInfo
+
+                count = count + 1
+
+        if gamelist is not None:
+            self.metadataHandler.writeXml(self.outputDir, gamelist)
 
         self.logger.log('\n<--------- Post-conversion --------->')
         self.__postConversion__()
@@ -103,11 +153,12 @@ class ExoConverter:
         self.postProcess()
 
     # Full conversion for a given game    
-    def __convertGame__(self, game, gamelist, totalSize, count):
+    def __convertGame__(self, game, gamelist, totalSize, count, skipFrontendAssets=False):
         genre = self.metadataHandler.buildGenre(self.metadataHandler.metadatas.get(game.lower()), self.metadataHandler.fixGenres)
         self.logger.log(">>> %i/%i >>> %s: starting conversion" % (count, totalSize, game))
         metadata = self.metadataHandler.processGame(game, gamelist, genre, self.outputDir, self.useLongFolderNames, self.useGenreSubFolders,
-                                                    self.conversionType, self.collectionVersion, self.dosboxPureZip, None, None)
+                                                    self.conversionType, self.collectionVersion, self.dosboxPureZip, None, None,
+                                                    skipFrontendAssets=skipFrontendAssets)
 
         if (self.conversionType == util.batocera or self.conversionType == util.retrobat) and self.useLongFolderNames:
             gameDir = util.getCleanGameID(metadata,'.pc')
@@ -299,18 +350,36 @@ class ExoConverter:
         self.logger.log("  copied unpacked game -> %s" % destGame)
         self.__flattenDosnameSubdirIfWin3x__(gGator)
 
-    # Unzip game zip
+    # Unzip game zip (prefers native C `unzip` for multi-core speed, falls back to Python ZipFile)
     def __unzipGame__(self, gameZipPath, gGator):
-        with ZipFile(gameZipPath, 'r') as zipFile:
-            # Extract all the contents of zip file in current directory
-            self.logger.log("  unzipping " + gameZipPath)
-            zipFile.extractall(path=gGator.getLocalGameOutputDir())
+        destDir = gGator.getLocalGameOutputDir()
+        os.makedirs(destDir, exist_ok=True)
+        self.logger.log("  unzipping " + gameZipPath)
+        extractedViaNative = False
+        try:
+            useNativeUnzip = bool(self._unzipBin) and os.path.getsize(gameZipPath) >= 4 * 1024 * 1024
+        except OSError:
+            useNativeUnzip = False
+        if useNativeUnzip:
+            try:
+                res = subprocess.run(
+                    [self._unzipBin, '-q', '-o', gameZipPath, '-d', destDir],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if res.returncode == 0:
+                    extractedViaNative = True
+            except OSError:
+                extractedViaNative = False
+        if not extractedViaNative:
+            with ZipFile(gameZipPath, 'r') as zipFile:
+                zipFile.extractall(path=destDir)
         # Check folder name // !dos folder, if not the same rename it to the !dos one
-        unzippedDirs = [file for file in os.listdir(gGator.getLocalGameOutputDir()) if
-                        os.path.isdir(os.path.join(gGator.getLocalGameOutputDir(), file))]
+        unzippedDirs = [file for file in os.listdir(destDir) if
+                        os.path.isdir(os.path.join(destDir, file))]
         if len(unzippedDirs) == 1 and unzippedDirs[0] != gGator.game and not gGator.isWin3x():
             self.logger.log("  fixing extracted dir %s to !dos name %s" % (unzippedDirs[0], gGator.game))
-            os.rename(os.path.join(gGator.getLocalGameOutputDir(), unzippedDirs[0]), os.path.join(gGator.getLocalGameOutputDir(), gGator.game))
+            os.rename(os.path.join(destDir, unzippedDirs[0]), os.path.join(destDir, gGator.game))
         # isWin3x path: lift <dosname>/* to game root so CWD matches eXoDOS
         # "mount c .\eXoDOS\<dosname>" (MyMenu starts at LFN root, not dosname).
         self.__flattenDosnameSubdirIfWin3x__(gGator)

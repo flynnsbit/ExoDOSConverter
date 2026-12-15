@@ -107,18 +107,21 @@ class GameGenerator:
             'whalvoy2': ["Whale's Voyage (1993).zip"]  # @mount e .\Games\whalvoy1\WVCD
         }
         if self.game in needsFirstGame:
+            import tempfile
             for previousGameZip in needsFirstGame[self.game]:
-                # unzip game dependency
-                with ZipFile(os.path.join(util.getCollectionGamesDir(self.exoCollectionDir, self.collectionVersion),
-                                          previousGameZip), 'r') as zipFile:
-                    # Extract all the contents of zip file in current directory
-                    self.logger.log("  unzipping previous game " + previousGameZip)
-                    zipFile.extractall(
-                        path=util.getCollectionGamesDir(self.exoCollectionDir, self.collectionVersion))
-                # copy its directory or directory part to the inside of the second game dir
-                shutil.move(os.path.join(util.getCollectionGamesDir(self.exoCollectionDir, self.collectionVersion),
-                                         self.fullnameToGameDir.get(os.path.splitext(previousGameZip)[0])),
-                            os.path.join(self.getLocalGameOutputDir()))
+                # Extract game dependency into an isolated temp dir (thread-safe & never mutates collection dir)
+                prevZipPath = os.path.join(
+                    util.getCollectionGamesDir(self.exoCollectionDir, self.collectionVersion),
+                    previousGameZip,
+                )
+                with tempfile.TemporaryDirectory(prefix='edc-prevdep-') as depTmpDir:
+                    with ZipFile(prevZipPath, 'r') as zipFile:
+                        self.logger.log("  unzipping previous game " + previousGameZip)
+                        zipFile.extractall(path=depTmpDir)
+                    depDirName = self.fullnameToGameDir.get(os.path.splitext(previousGameZip)[0])
+                    depSrc = os.path.join(depTmpDir, depDirName) if depDirName else depTmpDir
+                    if os.path.isdir(depSrc):
+                        shutil.move(depSrc, os.path.join(self.getLocalGameOutputDir()))
 
     ######################################
 
@@ -293,22 +296,22 @@ class GameGenerator:
             for fileToRemove in tobeRemoved:
                 self.logger.log("    remove non-compatible file %s" % fileToRemove)
                 os.remove(os.path.join(self.getLocalGameDataOutputDir(), fileToRemove))
-        # Create about.jpg combining About.txt and pic of the game
+        # Create about.jpg combining About.txt and pic of the game (only when downloaded_images pic exists)
         if self.metadata.frontPic is not None:
-            cover = os.path.join(self.getLocalGameOutputDir(),
-                                 '5_About' + os.path.splitext(self.metadata.frontPic)[-1])
-            shutil.move(
-                os.path.join(self.outputDir, 'downloaded_images', ntpath.basename(self.metadata.frontPic)), cover)
-            aboutTxt = open(os.path.join(self.getLocalGameOutputDir(), '2_About.txt'), 'r', encoding='utf-8')
-            mister.text2png(self.scriptDir, aboutTxt.read(), cover,
-                            os.path.join(self.getLocalGameOutputDir(), '2_About.jpg'))
-            aboutTxt.close()
-            os.remove(os.path.join(self.getLocalGameOutputDir(), '2_About.txt'))
-            os.remove(os.path.join(self.getLocalGameOutputDir(),
-                                   '5_About' + os.path.splitext(self.metadata.frontPic)[-1]))
+            srcPic = os.path.join(self.outputDir, 'downloaded_images', ntpath.basename(self.metadata.frontPic))
+            if os.path.isfile(srcPic):
+                cover = os.path.join(self.getLocalGameOutputDir(),
+                                     '5_About' + os.path.splitext(self.metadata.frontPic)[-1])
+                shutil.move(srcPic, cover)
+                aboutTxt = open(os.path.join(self.getLocalGameOutputDir(), '2_About.txt'), 'r', encoding='utf-8')
+                mister.text2png(self.scriptDir, aboutTxt.read(), cover,
+                                os.path.join(self.getLocalGameOutputDir(), '2_About.jpg'))
+                aboutTxt.close()
+                os.remove(os.path.join(self.getLocalGameOutputDir(), '2_About.txt'))
+                os.remove(os.path.join(self.getLocalGameOutputDir(),
+                                       '5_About' + os.path.splitext(self.metadata.frontPic)[-1]))
 
-        if not os.path.exists(os.path.join(self.outputDir, 'games')):
-            os.mkdir(os.path.join(self.outputDir, 'games'))
+        os.makedirs(os.path.join(self.outputDir, 'games'), exist_ok=True)
 
         gameFolderName = util.getCleanGameID(self.metadata, '')
         targetGameOutputDir = os.path.join(self.outputDir, 'games', gameFolderName)

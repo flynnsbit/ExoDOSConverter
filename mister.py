@@ -416,16 +416,14 @@ def __stripExoLayoutPrefix__(path):
 def convertCD(localPath, gGator, letter='d'):
     # Move cds file
     # TODO see if we can do makedirs below instead
-    if not os.path.exists(os.path.join(gGator.outputDir, 'cd')):
-        os.mkdir(os.path.join(gGator.outputDir, 'cd'))
+    os.makedirs(os.path.join(gGator.outputDir, 'cd'), exist_ok=True)
 
     if os.path.isdir(localPath):
         return convertMountedFolder('d', localPath, gGator)
     else:
         gameCDDir = os.path.join(gGator.outputDir, 'cd', gGator.game)
         # Move cds file
-        if not os.path.exists(gameCDDir):
-            os.mkdir(gameCDDir)
+        os.makedirs(gameCDDir, exist_ok=True)
 
         imgmountDir = os.path.dirname(localPath)
 
@@ -520,15 +518,13 @@ def convertCD(localPath, gGator, letter='d'):
 def convertFloppy(localPath, gGator, letter, emit_command=True):
     # Move bootable file
     # TODO see if we can do makedirs below instead
-    if not os.path.exists(os.path.join(gGator.outputDir, 'floppy')):
-        os.mkdir(os.path.join(gGator.outputDir, 'floppy'))
+    os.makedirs(os.path.join(gGator.outputDir, 'floppy'), exist_ok=True)
 
     if os.path.isdir(localPath):
         return convertMountedFolder(letter, localPath, gGator)
     else:
         gameFloppyDir = os.path.join(gGator.outputDir, 'floppy', gGator.game)
-        if not os.path.exists(gameFloppyDir):
-            os.mkdir(gameFloppyDir)
+        os.makedirs(gameFloppyDir, exist_ok=True)
         dest = os.path.join(gameFloppyDir, ntpath.basename(localPath))
         if not os.path.exists(localPath):
             # Soft-fail like convertCD: do not abort the whole game when a
@@ -555,15 +551,13 @@ def convertFloppy(localPath, gGator, letter, emit_command=True):
 def convertBootDisk(localPath, gGator):
     # Move bootable file
     # TODO see if we can do makedirs below instead
-    if not os.path.exists(os.path.join(gGator.outputDir, 'bootdisk')):
-        os.mkdir(os.path.join(gGator.outputDir, 'bootdisk'))
+    os.makedirs(os.path.join(gGator.outputDir, 'bootdisk'), exist_ok=True)
 
     if os.path.isdir(localPath):
         return convertMountedFolder('c', localPath, gGator)
     else:
         gameBootDiskDir = os.path.join(gGator.outputDir, 'bootdisk', gGator.game)
-        if not os.path.exists(gameBootDiskDir):
-            os.mkdir(gameBootDiskDir)
+        os.makedirs(gameBootDiskDir, exist_ok=True)
         gGator.logger.log("      move %s to %s folder" % (ntpath.basename(localPath), 'bootdisk'))
         shutil.move(localPath,
                     os.path.join(gameBootDiskDir, os.path.splitext(ntpath.basename(localPath))[0] + '.vhd'))

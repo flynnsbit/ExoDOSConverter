@@ -1364,8 +1364,42 @@ def _launchbox_sanitize(name: str) -> str:
     return re.sub(r"[:'/\\*?\"<>|]", "_", name).strip()
 
 
+import threading
+
+_DIR_INDEX_LOCK = threading.Lock()
+_DIR_FILE_INDEX: dict[str, dict[str, str]] = {}
+
+
+def clear_dir_index_cache() -> None:
+    """Clear the cached eXoDOS artwork directory index (mainly for tests)."""
+    with _DIR_INDEX_LOCK:
+        _DIR_FILE_INDEX.clear()
+
+
+def _get_dir_file_index(directory: str) -> dict[str, str]:
+    """Return a cached {lowercase_filename: full_path} map for ``directory`` via a single scandir."""
+    with _DIR_INDEX_LOCK:
+        cached = _DIR_FILE_INDEX.get(directory)
+        if cached is not None:
+            return cached
+    entries: dict[str, str] = {}
+    try:
+        with os.scandir(directory) as it:
+            for entry in it:
+                try:
+                    if entry.is_file():
+                        entries[entry.name.lower()] = entry.path
+                except OSError:
+                    continue
+    except OSError:
+        entries = {}
+    with _DIR_INDEX_LOCK:
+        _DIR_FILE_INDEX[directory] = entries
+    return entries
+
+
 def find_exodos_box_art(collection_root: str, title: str, catalog_title: str = "") -> str | None:
-    """Fast direct-probe lookup of eXoDOS Box - Front (or Title Screenshot) artwork."""
+    """Fast indexed lookup of eXoDOS Box - Front (or Title Screenshot) artwork."""
     if not collection_root or not os.path.isdir(collection_root):
         return None
     img_root = os.path.join(collection_root, "Images", "MS-DOS")
@@ -1388,7 +1422,7 @@ def find_exodos_box_art(collection_root: str, title: str, catalog_title: str = "
 
     sanitized: list[str] = []
     for rn in raw_names:
-        sn = _launchbox_sanitize(rn)
+        sn = _launchbox_sanitize(rn).lower()
         if sn and sn not in sanitized:
             sanitized.append(sn)
         # Also try replacing '&' or collapsing multiple underscores
@@ -1415,13 +1449,14 @@ def find_exodos_box_art(collection_root: str, title: str, catalog_title: str = "
     suffixes = ("-01.jpg", "-01.png", "-02.jpg", "-00.png", "-00.jpg", "-01.jpeg", ".jpg", ".png")
 
     for d in search_dirs:
-        if not os.path.isdir(d):
+        idx = _get_dir_file_index(d)
+        if not idx:
             continue
         for base in sanitized:
             for suf in suffixes:
-                cand = os.path.join(d, base + suf)
-                if os.path.isfile(cand):
-                    return cand
+                hit = idx.get(base + suf)
+                if hit is not None:
+                    return hit
     return None
 
 
@@ -1449,7 +1484,7 @@ def find_exodos_clear_logo(collection_root: str, title: str, catalog_title: str 
 
     sanitized: list[str] = []
     for rn in raw_names:
-        sn = _launchbox_sanitize(rn)
+        sn = _launchbox_sanitize(rn).lower()
         if sn and sn not in sanitized:
             sanitized.append(sn)
         sn2 = re.sub(r"_+", "_", sn)
@@ -1466,13 +1501,14 @@ def find_exodos_clear_logo(collection_root: str, title: str, catalog_title: str 
     ]
     suffixes = ("-01.png", "-02.png", "-00.png", "-01.jpg", ".png", ".jpg")
     for d in search_dirs:
-        if not os.path.isdir(d):
+        idx = _get_dir_file_index(d)
+        if not idx:
             continue
         for base in sanitized:
             for suf in suffixes:
-                cand = os.path.join(d, base + suf)
-                if os.path.isfile(cand):
-                    return cand
+                hit = idx.get(base + suf)
+                if hit is not None:
+                    return hit
     return None
 
 
@@ -2501,25 +2537,45 @@ def find_antigravity_cli() -> str | None:
     return None
 
 
-def _scan_agy_brain_images(brain_dir: str) -> dict[str, tuple[float, int]]:
-    """Return {path: (mtime, size)} for generated images inside ~/.gemini/antigravity-cli/brain."""
+def _scan_agy_brain_images(brain_dir: str, min_mtime: float | None = None) -> dict[str, tuple[float, int]]:
+    """Return {path: (mtime, size)} for generated images inside ~/.gemini/antigravity-cli/brain.
+
+    When ``min_mtime`` is given, skips top-level conversation folders untouched before
+    ``min_mtime - 5.0`` so polling checks only active sessions instead of walking the
+    entire historical brain tree every 0.5s.
+    """
     found: dict[str, tuple[float, int]] = {}
     if not os.path.isdir(brain_dir):
         return found
-    for root, dirs, files in os.walk(brain_dir):
-        # Ignore internal log thumbnails
-        dirs[:] = [d for d in dirs if d != ".system_generated"]
-        for fn in files:
-            low = fn.lower()
-            if not (low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png")):
+    try:
+        top_entries = list(os.scandir(brain_dir))
+    except OSError:
+        return found
+    for entry in top_entries:
+        if entry.name == ".system_generated":
+            continue
+        try:
+            if not entry.is_dir(follow_symlinks=False):
                 continue
-            p = os.path.join(root, fn)
-            try:
-                st = os.stat(p)
-                if st.st_size >= 16_384:
-                    found[p] = (st.st_mtime, st.st_size)
-            except OSError:
-                continue
+            if min_mtime is not None:
+                st_dir = entry.stat(follow_symlinks=False)
+                if st_dir.st_mtime < min_mtime - 5.0:
+                    continue
+        except OSError:
+            continue
+        for root, dirs, files in os.walk(entry.path):
+            dirs[:] = [d for d in dirs if d != ".system_generated"]
+            for fn in files:
+                low = fn.lower()
+                if not (low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".png")):
+                    continue
+                p = os.path.join(root, fn)
+                try:
+                    st = os.stat(p)
+                    if st.st_size >= 16_384 and (min_mtime is None or st.st_mtime >= min_mtime - 1.0):
+                        found[p] = (st.st_mtime, st.st_size)
+                except OSError:
+                    continue
     return found
 
 
@@ -2531,6 +2587,7 @@ def _call_antigravity_cli_image(
     layout: str,
     title_style: str = "thedraw",
     timeout: int = 110,
+    concurrent_safe: bool = False,
 ) -> tuple[bytes, str]:
     """Use the user's signed-in Antigravity CLI (`agy -p`) + Nano Banana subscription to generate the DOS VGA illustration."""
     agy_bin = find_antigravity_cli()
@@ -2574,8 +2631,8 @@ def _call_antigravity_cli_image(
         cmd.extend(["--add-dir", os.path.dirname(box_art_path)])
 
     brain_dir = os.path.expanduser("~/.gemini/antigravity-cli/brain")
-    before_imgs = _scan_agy_brain_images(brain_dir)
     t_start = time.time()
+    before_imgs = {} if concurrent_safe else _scan_agy_brain_images(brain_dir, min_mtime=t_start - 10.0)
 
     env = os.environ.copy()
     local_bin = os.path.expanduser("~/.local/bin")
@@ -2593,49 +2650,62 @@ def _call_antigravity_cli_image(
     detected_path: str | None = None
     detected_at: float | None = None
 
-    try:
-        while True:
-            rc = proc.poll()
-            now = time.time()
-            # Check for newly created Nano Banana image inside agy's brain dir
-            current_imgs = _scan_agy_brain_images(brain_dir)
-            new_imgs = [
-                (mtime, p)
-                for p, (mtime, _sz) in current_imgs.items()
-                if p not in before_imgs and mtime >= t_start - 1.0
-            ]
-            if new_imgs:
-                new_imgs.sort(reverse=True)
-                newest_path = new_imgs[0][1]
-                if newest_path != detected_path:
-                    detected_path = newest_path
-                    detected_at = now
-                elif rc is None and detected_at is not None and (now - detected_at) >= 12.0:
-                    # Nano Banana already wrote the finished image >12s ago; avoid waiting for extra critique passes!
+    if concurrent_safe:
+        # In multi-worker batch mode, wait strictly for this subprocess's stdout
+        # so sibling concurrent `agy` jobs never steal each other's brain images.
+        try:
+            out_txt, err_txt = proc.communicate(timeout=timeout + 5)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                out_txt, err_txt = proc.communicate(timeout=4)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                out_txt, err_txt = proc.communicate()
+    else:
+        try:
+            while True:
+                rc = proc.poll()
+                now = time.time()
+                # Check for newly created Nano Banana image inside agy's brain dir
+                current_imgs = _scan_agy_brain_images(brain_dir, min_mtime=t_start)
+                new_imgs = [
+                    (mtime, p)
+                    for p, (mtime, _sz) in current_imgs.items()
+                    if p not in before_imgs and mtime >= t_start - 1.0
+                ]
+                if new_imgs:
+                    new_imgs.sort(reverse=True)
+                    newest_path = new_imgs[0][1]
+                    if newest_path != detected_path:
+                        detected_path = newest_path
+                        detected_at = now
+                    elif rc is None and detected_at is not None and (now - detected_at) >= 12.0:
+                        # Nano Banana already wrote the finished image >12s ago; avoid waiting for extra critique passes!
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=4)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                        break
+
+                if rc is not None:
+                    break
+                if (now - t_start) > timeout + 5:
                     proc.terminate()
                     try:
                         proc.wait(timeout=4)
                     except subprocess.TimeoutExpired:
                         proc.kill()
                     break
-
-            if rc is not None:
-                break
-            if (now - t_start) > timeout + 5:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=4)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                break
-            time.sleep(0.5)
-    finally:
-        out_txt = ""
-        err_txt = ""
-        try:
-            out_txt, err_txt = proc.communicate(timeout=3)
-        except Exception:
-            pass
+                time.sleep(0.5)
+        finally:
+            out_txt = ""
+            err_txt = ""
+            try:
+                out_txt, err_txt = proc.communicate(timeout=3)
+            except Exception:
+                pass
 
     combined = f"{out_txt}\n{err_txt}"
     if "Authentication required" in combined or "Please sign in" in combined:
@@ -2647,9 +2717,9 @@ def _call_antigravity_cli_image(
         if os.path.isfile(cand) and cand != box_art_path:
             detected_path = cand
 
-    # 2) Final re-scan of agy brain dir in case file landed right as process exited
-    if not detected_path or not os.path.isfile(detected_path):
-        after_imgs = _scan_agy_brain_images(brain_dir)
+    # 2) Final re-scan of agy brain dir in single-worker mode in case file landed right as process exited
+    if not concurrent_safe and (not detected_path or not os.path.isfile(detected_path)):
+        after_imgs = _scan_agy_brain_images(brain_dir, min_mtime=t_start)
         new_imgs = [
             (mtime, p)
             for p, (mtime, _sz) in after_imgs.items()
@@ -2693,11 +2763,11 @@ def generate_ai_ansi_art(
     layout: str = "full80",
     title_style: str = "thedraw",
     cache_dir: str | None = None,
+    concurrent_safe: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     """Invoke Gemini Image-to-ANSI or Multimodal LLM (with eXoDOS box art) to craft a bespoke 90s ANSI scene."""
     fonts = sorted(load_tdf_fonts().keys())
     box_art_path = find_exodos_box_art(collection_root, game_info.get("title") or "", catalog_title)
-    box_art_inline = _encode_image_for_gemini(box_art_path) if box_art_path else None
 
     prov = (provider or "gemini").strip().lower()
     model_used = ""
@@ -2711,6 +2781,7 @@ def generate_ai_ansi_art(
             layout=layout,
             title_style=title_style,
             timeout=110,
+            concurrent_safe=concurrent_safe,
         )
         ansi_bytes = render_image_master_ansi(
             image_bytes=raw_img,
@@ -2736,6 +2807,8 @@ def generate_ai_ansi_art(
         with open(out_ans, "wb") as fh:
             fh.write(ansi_bytes)
         return ansi_bytes, {"_model_used": model_used, "_mode": "agy_nano_banana", "_box_art_used": bool(box_art_path)}
+
+    box_art_inline = _encode_image_for_gemini(box_art_path) if box_art_path else None
 
     # Path A: 2-Stage Box-Art-Guided Gemini Image-to-ANSI (gemini-3-pro-image / nano-banana-3 / flash-image)!
     if prov == "gemini" and is_gemini_image_model(model):

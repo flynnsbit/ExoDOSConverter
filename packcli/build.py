@@ -184,7 +184,8 @@ def build_from_recipe(recipe: PackRecipe) -> int:
         )
 
         t0 = time.time()
-        if not state.refreshCollection(buildCache=True):
+        # MiSTer VHD builds do not use Batocera's 25,000+ file image caches
+        if not state.refreshCollection(buildCache=False):
             print("ERROR: collection refresh failed", file=sys.stderr)
             return 1
 
@@ -222,6 +223,8 @@ def build_from_recipe(recipe: PackRecipe) -> int:
             conf["misterAudio"] = recipe.audio  # sb | gus → AUTOEXEC audio block
             conf["misterTarget"] = recipe.target  # mister|picomem|picogus|picoide
             conf["preExtractGames"] = True
+            conf["misterFastBuild"] = "true"
+            conf["misterMoveToStaging"] = "true"
             conf["misterStagingDir"] = os.path.join(work_dir, ".edc-staging")
             assets = state.getValue("misterDosforgeBootAssets")
             if assets:

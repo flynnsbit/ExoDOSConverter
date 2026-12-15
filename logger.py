@@ -1,6 +1,7 @@
 import queue
 import re
 import sys
+import threading
 
 
 class Logger:
@@ -10,6 +11,7 @@ class Logger:
 
     def __init__(self):
         self.log_queue = queue.Queue()
+        self._print_lock = threading.Lock()
 
     # Print dictionary to logger
     def printDict(self, dictList, level=INFO):
@@ -24,11 +26,12 @@ class Logger:
     # Print one line msg to logger
     def log(self, msg, level=INFO, replaceLine=False):
         self.log_queue.put([level, replaceLine, msg.rstrip('\n').strip('\r')])
-        if not replaceLine:
-            self.__safePrint__(msg.rstrip('\n'))
-        else:
-            #no reason we can't have two \r incase its missing
-            self.__safePrint__(msg.rstrip('\n'), end='\r')
+        with self._print_lock:
+            if not replaceLine:
+                self.__safePrint__(msg.rstrip('\n'))
+            else:
+                #no reason we can't have two \r incase its missing
+                self.__safePrint__(msg.rstrip('\n'), end='\r')
 
     # Console-safe print: headless Windows consoles default to cp1252 and raise
     # UnicodeEncodeError on the many non-ASCII game titles in the collection.

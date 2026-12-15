@@ -26,6 +26,8 @@ class MetadataHandler:
         self.logger = logger
         self.metadatas = dict()
         self.fixGenres = self.loadFixGenre(scriptDir, collectionVersion)
+        self._gamelist_index = None
+        self._gamelist_index_root = None
 
 
     # Reads a given node
@@ -54,47 +56,85 @@ class MetadataHandler:
             f.write(xmlstr.encode('utf-8'))
 
     # Parse exo collection metadata file
-    def parseXmlMetadata(self):
+    def parseXmlMetadata(self, targetGames=None, skipPics=False):
         xmlPath = os.path.join(util.getCollectionMetadataDir(self.exoCollectionDir), util.getCollectionMetadataID(self.collectionVersion) + '.xml')
-        # xmlPath = os.path.join(self.exoCollectionDir, 'xml', 'all', util.getCollectionMetadataID(self.collectionVersion) + '.xml')
-        # if not os.path.exists(xmlPath):  # v6 # C64 Dreams
-        #     xmlPath = os.path.join(self.exoCollectionDir, 'Data', 'Platforms', util.getCollectionMetadataID(self.collectionVersion) + '.xml')
 
         metadatas = dict()
+        excludedNames = frozenset(
+            util.exoCollectionsDirs[x]['gamesDir'] for x in util.exoCollectionsDirs.keys()
+        )
+        targetSet = None
+        if targetGames is not None:
+            targetSet = set()
+            for gname in targetGames:
+                low = str(gname).lower()
+                targetSet.add(low)
+                if low == 'h.e.r.o':
+                    targetSet.add('h.e.r.o.')
+
         if os.path.exists(xmlPath):
-            parser = etree.XMLParser(encoding="utf-8")
-            games = etree.parse(xmlPath, parser=parser).findall(".//Game")
-            for g in games:
-                name = self.__getNode__(g, 'Title')
-                if name not in list(map(lambda x: util.exoCollectionsDirs[x]['gamesDir'], list(util.exoCollectionsDirs.keys()))):
-                    try:
-                        path = self.__getNode__(g, 'ApplicationPath').split("\\")
-                        dosname = path[-2]
-                        metadataname = os.path.splitext(path[-1])[0]
-                        #                    print("%s %s %s" %(dosname, name, metadataname))
-                        desc = self.__getNode__(g, 'Notes') if self.__getNode__(g, 'Notes') is not None else ''
-                        releasedate = self.__getNode__(g, 'ReleaseDate')[:4] if self.__getNode__(g, 'ReleaseDate') is not None else None
-                        developer = self.__getNode__(g, 'Developer')
-                        publisher = self.__getNode__(g, 'Publisher')
-                        genres = self.__getNode__(g, 'Genre').split(';') if self.__getNode__(g, 'Genre') is not None else []
-                        manual = self.__getNode__(g, 'ManualPath')
-                        manualpath = util.localOSPath(os.path.join(self.exoCollectionDir, manual)) if manual is not None else None
+            # Stream <Game> elements with iterparse and clear immediately to avoid
+            # holding the entire ~40 MB DOM in memory or doing 7,666x pic lookups
+            # when only a subset of games was selected.
+            context = etree.iterparse(xmlPath, events=('end',))
+            for _event, g in context:
+                if g.tag != 'Game':
+                    continue
+                try:
+                    appPathText = self.__getNode__(g, 'ApplicationPath')
+                    if not appPathText:
+                        g.clear()
+                        continue
+                    path = appPathText.split("\\")
+                    if len(path) < 2:
+                        g.clear()
+                        continue
+                    dosname = path[-2]
+                    dosKey = dosname.lower()
+                    if targetSet is not None and dosKey not in targetSet:
+                        g.clear()
+                        continue
+
+                    name = self.__getNode__(g, 'Title')
+                    if name in excludedNames:
+                        g.clear()
+                        continue
+
+                    metadataname = os.path.splitext(path[-1])[0]
+                    notesNode = self.__getNode__(g, 'Notes')
+                    desc = notesNode if notesNode is not None else ''
+                    relNode = self.__getNode__(g, 'ReleaseDate')
+                    releasedate = relNode[:4] if relNode is not None else None
+                    developer = self.__getNode__(g, 'Developer')
+                    publisher = self.__getNode__(g, 'Publisher')
+                    genreNode = self.__getNode__(g, 'Genre')
+                    genres = genreNode.split(';') if genreNode is not None else []
+                    manual = self.__getNode__(g, 'ManualPath')
+                    manualpath = util.localOSPath(os.path.join(self.exoCollectionDir, manual)) if manual is not None else None
+
+                    frontPic = None
+                    if not skipPics and self.cache is not None:
                         cachePic = util.findPics(name, self.cache)
                         frontPic = cachePic if cachePic is not None else util.findPics(dosname, self.cache)
-                        # Extra fields for MiSTer README.ANS (A8). Safe None when absent.
-                        source = self.__getNode__(g, 'Source')
-                        maxplayers = self.__getNode__(g, 'MaxPlayers')
-                        playmode = self.__getNode__(g, 'PlayMode')
-                        series = self.__getNode__(g, 'Series')
-                        metadata = DosGame(
-                            dosname, metadataname, name, genres, publisher, developer,
-                            releasedate, frontPic, manualpath, desc,
-                            source, maxplayers, playmode, series,
-                        )
-                        metadatas[metadata.dosname.lower()] = metadata
 
-                    except:
-                        self.logger.log('  Error %s while getting metadata for %s\n' % (sys.exc_info()[0], self.__getNode__(g, 'Title')), self.logger.ERROR)
+                    # Extra fields for MiSTer README.ANS (A8). Safe None when absent.
+                    source = self.__getNode__(g, 'Source')
+                    maxplayers = self.__getNode__(g, 'MaxPlayers')
+                    playmode = self.__getNode__(g, 'PlayMode')
+                    series = self.__getNode__(g, 'Series')
+                    metadata = DosGame(
+                        dosname, metadataname, name, genres, publisher, developer,
+                        releasedate, frontPic, manualpath, desc,
+                        source, maxplayers, playmode, series,
+                    )
+                    metadatas[dosKey] = metadata
+                except Exception:
+                    self.logger.log('  Error %s while getting metadata for %s\n' % (sys.exc_info()[0], self.__getNode__(g, 'Title')), self.logger.ERROR)
+                finally:
+                    g.clear()
+                    # Early exit once all requested games have been found
+                    if targetSet is not None and len(metadatas) >= len(targetSet):
+                        break
         self.logger.log('Loaded %i metadatas' % len(metadatas.keys()))
         self.metadatas = metadatas
         return metadatas
@@ -112,9 +152,11 @@ class MetadataHandler:
             return None
 
     # Process and export metadata to in-memory gamelist xml for a given game    
-    def processGame(self, game, gamelist, genre, outputDir, useLongFolderNames, useGenreSubFolders, conversionType, collectionVersion, rezipped, nameOverride, manualOverride):
+    def processGame(self, game, gamelist, genre, outputDir, useLongFolderNames, useGenreSubFolders, conversionType, collectionVersion, rezipped, nameOverride, manualOverride, skipFrontendAssets=False):
         gameMetadata = self.__handleMetadata__(game)
         self.logger.log("  computed genre %s" % genre)
+        if skipFrontendAssets:
+            return gameMetadata
         self.logger.log("  copy pics and manual")
         if gameMetadata.frontPic is not None and os.path.exists(gameMetadata.frontPic):
             shutil.copy2(gameMetadata.frontPic, os.path.join(outputDir, 'downloaded_images'))
@@ -122,7 +164,8 @@ class MetadataHandler:
             self.logger.log('  <WARNING> No pic found for %s, please file a report on Github with the game name' % game, self.logger.WARNING)
         if gameMetadata.manual is not None and os.path.exists(gameMetadata.manual):
             shutil.copy2(gameMetadata.manual, os.path.join(outputDir, 'manuals'))
-        self.__writeGamelistEntry__(gamelist, gameMetadata, game, genre, useLongFolderNames, useGenreSubFolders, conversionType, collectionVersion, rezipped, nameOverride, manualOverride)
+        if gamelist is not None:
+            self.__writeGamelistEntry__(gamelist, gameMetadata, game, genre, useLongFolderNames, useGenreSubFolders, conversionType, collectionVersion, rezipped, nameOverride, manualOverride)
         return gameMetadata
 
     # Replaces “ ” ’ …
@@ -171,8 +214,15 @@ class MetadataHandler:
 
         gamelistname = nameOverride if (nameOverride is not None and collectionVersion == util.EXOSCUMMVM) else metadata.name
 
-        existsInGamelist = [child for child in root.iter('game') if
-                            self.__getNode__(child, "name") == gamelistname and self.__getNode__(child, "releasedate") == year]
+        if self._gamelist_index is None or self._gamelist_index_root is not root:
+            self._gamelist_index_root = root
+            self._gamelist_index = {}
+            for child in root.iter('game'):
+                key = (self.__getNode__(child, "name"), self.__getNode__(child, "releasedate"))
+                self._gamelist_index.setdefault(key, []).append(child)
+
+        gamelistKey = (gamelistname, year)
+        existsInGamelist = self._gamelist_index.get(gamelistKey, [])
 
         if len(existsInGamelist) == 0:
             gameElt = etree.SubElement(root, 'game')
@@ -185,6 +235,7 @@ class MetadataHandler:
             etree.SubElement(gameElt, 'genre').text = genre
             etree.SubElement(gameElt, 'manual').text = manual
             etree.SubElement(gameElt, 'image').text = frontPic
+            self._gamelist_index.setdefault(gamelistKey, []).append(gameElt)
         else:
             # TODO not clear
             # game exists lets make sure path is correct to whats been done with subFolders/longNames

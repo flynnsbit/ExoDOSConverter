@@ -1127,6 +1127,273 @@ def _fast_lookup_xml_game(collection_dir: str, title: str, catalog_name: str = "
     }
 
 
+def _load_xml_index(collection_dir: str) -> dict[str, dict[str, dict]]:
+    """Parse MS-DOS.xml ONCE via streaming iterparse into O(1) lookup indices.
+
+    Returns ``{"by_title": {...}, "by_dosname": {...}, "by_bat": {...}}``.
+    Eliminates re-reading the ~40 MB XML file per game during batch AI runs.
+    """
+    empty: dict[str, dict[str, dict]] = {"by_title": {}, "by_dosname": {}, "by_bat": {}}
+    if not collection_dir:
+        return empty
+    xml_path = os.path.join(collection_dir, "Data", "Platforms", "MS-DOS.xml")
+    if not os.path.isfile(xml_path):
+        return empty
+
+    import xml.etree.ElementTree as ET
+
+    by_title: dict[str, dict] = {}
+    by_dosname: dict[str, dict] = {}
+    by_bat: dict[str, dict] = {}
+    try:
+        for _event, elem in ET.iterparse(xml_path, events=("end",)):
+            if elem.tag != "Game":
+                continue
+            title_txt = (elem.findtext("Title") or "").strip()
+            app_path = (elem.findtext("ApplicationPath") or "").strip()
+            genre_raw = elem.findtext("Genre") or ""
+            genres = [g.strip() for g in genre_raw.split(";") if g.strip()]
+            rel = elem.findtext("ReleaseDate") or ""
+            info = {
+                "title": title_txt,
+                "year": rel[:4] if len(rel) >= 4 else None,
+                "genres": genres,
+                "developer": elem.findtext("Developer") or None,
+                "publisher": elem.findtext("Publisher") or None,
+                "notes": elem.findtext("Notes") or "",
+                "source": elem.findtext("Source") or None,
+                "max_players": elem.findtext("MaxPlayers") or None,
+                "play_mode": elem.findtext("PlayMode") or None,
+                "series": elem.findtext("Series") or None,
+            }
+            if title_txt:
+                by_title.setdefault(title_txt.lower(), info)
+            if app_path:
+                parts = app_path.replace("/", "\\").split("\\")
+                if len(parts) >= 2:
+                    by_dosname.setdefault(parts[-2].lower(), info)
+                bat_stem = os.path.splitext(parts[-1])[0].strip()
+                if bat_stem:
+                    by_bat.setdefault(bat_stem.lower(), info)
+            elem.clear()
+    except Exception:
+        pass
+    return {"by_title": by_title, "by_dosname": by_dosname, "by_bat": by_bat}
+
+
+def _lookup_xml_from_index(index: dict[str, dict[str, dict]], title: str, dosname: str = "") -> dict | None:
+    """Resolve one game's XML metadata in O(1) from an index built by ``_load_xml_index``."""
+    by_title = index.get("by_title") or {}
+    by_dosname = index.get("by_dosname") or {}
+    by_bat = index.get("by_bat") or {}
+
+    if dosname:
+        hit = by_dosname.get(dosname.strip().lower())
+        if hit is not None:
+            return dict(hit)
+
+    candidates: list[str] = []
+    t = (title or "").strip()
+    if t:
+        candidates.append(t)
+        stripped = re.sub(r"\s*\(\d{4}\)\s*$", "", t).strip()
+        if stripped and stripped not in candidates:
+            candidates.append(stripped)
+        if ", The" in stripped:
+            reordered = "The " + stripped.replace(", The", "").strip()
+            if reordered not in candidates:
+                candidates.append(reordered)
+
+    for cand in candidates:
+        hit = by_title.get(cand.lower())
+        if hit is not None:
+            return dict(hit)
+    if t:
+        hit = by_bat.get(t.lower())
+        if hit is not None:
+            return dict(hit)
+    return None
+
+
+def _run_batch_ai(args) -> int:
+    """Process a batch of games in one persistent Python process with concurrent workers.
+
+    Parses MS-DOS.xml once, indexes box-art folders once, preloads .TDF fonts once,
+    and streams one NDJSON result object per game to stdout as soon as it finishes.
+    """
+    import base64
+    import json
+    import sys
+    import threading
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import ansi_studio
+
+    with open(args.batch_file, "r", encoding="utf-8") as fh:
+        jobs = json.load(fh)
+    if not isinstance(jobs, list):
+        print("Batch file must contain a JSON array of game specs", file=sys.stderr)
+        return 1
+
+    cdir = args.ai_cache_dir or ansi_studio.default_ai_cache_dir()
+    os.makedirs(cdir, exist_ok=True)
+
+    # Parse MS-DOS.xml and load TheDraw fonts ONCE for the whole batch!
+    xml_index = _load_xml_index(args.collection)
+    ansi_studio.load_tdf_fonts()
+
+    prov = (args.ai_provider or "gemini").strip().lower()
+    requested_workers = max(1, int(args.workers or 0)) if args.workers else (3 if prov in ("agy", "antigravity") else 4)
+    workers = min(requested_workers, max(1, len(jobs)))
+
+    state_lock = threading.Lock()
+    print_lock = threading.Lock()
+    stop_event = threading.Event()
+    shared = {
+        "active_model": args.ai_model or "",
+        "switched_to_gemini": False,
+        "quota_stopped": False,
+    }
+
+    def emit(obj: dict) -> None:
+        line = json.dumps(obj)
+        with print_lock:
+            print(line, flush=True)
+
+    def process_one(idx: int, item: dict) -> None:
+        title = str(item.get("title") or "").strip()
+        dosname = str(item.get("dosname") or "").strip()
+        year = str(item.get("year") or "").strip()
+        genres_raw = item.get("genres") or ""
+        regenerate = bool(item.get("regenerate", False))
+
+        if stop_event.is_set():
+            emit({"event": "skipped", "index": idx, "title": title, "reason": "quota_exhausted"})
+            return
+
+        xml_info = _lookup_xml_from_index(xml_index, title, dosname)
+        from_xml = xml_info is not None
+        if xml_info is None:
+            clean_t = re.sub(r"\s*\(\d{4}\)\s*$", "", title).strip() or title
+            if isinstance(genres_raw, list):
+                g_list = [str(g).strip() for g in genres_raw if str(g).strip()]
+            else:
+                g_list = [g.strip() for g in re.split(r"[;,]", str(genres_raw)) if g.strip()]
+            xml_info = {
+                "title": clean_t,
+                "year": year or None,
+                "genres": g_list,
+                "developer": None,
+                "publisher": None,
+                "notes": "Mount your eXoDOS collection folder to load full game description, developer, publisher, and audio specs.",
+                "source": "Commercial",
+                "max_players": "1",
+                "play_mode": "Single Player",
+                "series": None,
+            }
+
+        slug = ansi_studio._game_slug(xml_info["title"], dosname)
+        cached_file = os.path.join(cdir, f"{slug}.ans")
+        if not regenerate and os.path.isfile(cached_file):
+            emit({"event": "reused", "index": idx, "title": title, "resolved_title": xml_info["title"], "slug": slug})
+            return
+
+        emit({"event": "started", "index": idx, "title": title})
+
+        for attempt in range(2):
+            if stop_event.is_set():
+                emit({"event": "skipped", "index": idx, "title": title, "reason": "quota_exhausted"})
+                return
+            with state_lock:
+                mdl = shared["active_model"]
+            try:
+                art_bytes, bp = ansi_studio.generate_ai_ansi_art(
+                    provider=args.ai_provider,
+                    api_key=args.ai_api_key,
+                    model=mdl,
+                    endpoint=args.ai_endpoint,
+                    game_info=xml_info,
+                    dosname=dosname,
+                    collection_root=args.collection,
+                    catalog_title=title,
+                    layout=args.ai_layout,
+                    title_style=args.ai_title_style,
+                    cache_dir=cdir,
+                    concurrent_safe=(workers > 1),
+                )
+                meta_bytes, _ = render_readme_ans(**xml_info)
+                box_art_path = ansi_studio.find_exodos_box_art(args.collection, xml_info["title"], title) or ""
+                emit({
+                    "event": "done",
+                    "index": idx,
+                    "title": title,
+                    "resolved_title": xml_info["title"],
+                    "slug": slug,
+                    "from_xml": from_xml,
+                    "is_ai_enhanced": True,
+                    "ai_model_used": str((bp or {}).get("_model_used") or ""),
+                    "box_art_used": bool((bp or {}).get("_box_art_used")),
+                    "box_art_path": box_art_path,
+                    "art_b64": base64.b64encode(art_bytes).decode("ascii"),
+                    "metadata_b64": base64.b64encode(meta_bytes).decode("ascii"),
+                    "art_bytes": len(art_bytes),
+                })
+                return
+            except Exception as exc:
+                msg = " ".join(str(exc).splitlines()).strip()[:280]
+                low_err = msg.lower()
+                is_quota = (
+                    "resource_exhausted" in low_err
+                    or "code 429" in low_err
+                    or "http 429" in low_err
+                    or "usage limit reached" in low_err
+                    or "hit its usage limit" in low_err
+                )
+                is_third_party_quota = (
+                    "third-party usage limit" in low_err
+                    or "switch to gemini models" in low_err
+                )
+                if is_quota and is_third_party_quota and prov in ("agy", "antigravity") and attempt == 0:
+                    switched_now = False
+                    with state_lock:
+                        if shared["active_model"] != "gemini-4-neon-high":
+                            shared["active_model"] = "gemini-4-neon-high"
+                            shared["switched_to_gemini"] = True
+                            switched_now = True
+                    if switched_now:
+                        emit({"event": "model_switch", "new_model": "gemini-4-neon-high", "reason": msg})
+                    continue
+
+                if is_quota:
+                    should_emit_stop = False
+                    with state_lock:
+                        if not shared["quota_stopped"]:
+                            shared["quota_stopped"] = True
+                            should_emit_stop = True
+                    stop_event.set()
+                    if should_emit_stop:
+                        emit({"event": "quota_exhausted", "index": idx, "title": title, "error": msg})
+                    else:
+                        emit({"event": "skipped", "index": idx, "title": title, "reason": "quota_exhausted"})
+                    return
+
+                emit({"event": "error", "index": idx, "title": title, "error": msg})
+                return
+
+    if workers == 1:
+        for idx, item in enumerate(jobs):
+            process_one(idx, item)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(process_one, idx, item) for idx, item in enumerate(jobs)]
+            for fut in as_completed(futs):
+                try:
+                    fut.result()
+                except Exception as exc:
+                    emit({"event": "error", "index": -1, "title": "", "error": str(exc)[:240]})
+
+    return 0
+
+
 def _cli_main(argv=None) -> int:
     import argparse
     import base64
@@ -1134,21 +1401,28 @@ def _cli_main(argv=None) -> int:
     import ansi_studio
 
     parser = argparse.ArgumentParser(description="Render MyMenu README.ANS preview JSON")
-    parser.add_argument("--title", required=True, help="Game display title (e.g. 'DOOM (1993)')")
+    parser.add_argument("--title", default="", help="Game display title (e.g. 'DOOM (1993)')")
     parser.add_argument("--dosname", default="", help="Optional DOS short folder name")
     parser.add_argument("--collection", default="", help="Optional eXoDOS root for full MS-DOS.xml metadata")
     parser.add_argument("--year", default="", help="Fallback release year")
     parser.add_argument("--genres", default="", help="Fallback comma/semicolon-separated genres")
     parser.add_argument("--ai-enhance", action="store_true", help="Invoke AI Master ANSI Artist and cache result")
     parser.add_argument("--clear-ai-cache", action="store_true", help="Remove cached AI ANSI art for this game")
-    parser.add_argument("--ai-provider", default="gemini", help="gemini | openai")
+    parser.add_argument("--ai-provider", default="gemini", help="gemini | openai | agy")
     parser.add_argument("--ai-api-key", default="", help="API key for Gemini or OpenAI-compatible provider")
     parser.add_argument("--ai-model", default="", help="Model name override")
     parser.add_argument("--ai-endpoint", default="", help="OpenAI-compatible base URL (Ollama/Osaurus)")
     parser.add_argument("--ai-layout", default="full80", help="full80 | split40")
     parser.add_argument("--ai-title-style", default="thedraw", help="thedraw | integrated")
     parser.add_argument("--ai-cache-dir", default="", help="Override AI ANSI cache directory")
+    parser.add_argument("--batch-file", default="", help="JSON file of batch jobs (persistent multi-worker NDJSON mode)")
+    parser.add_argument("--workers", type=int, default=0, help="Concurrent AI workers for --batch-file mode")
     args = parser.parse_args(argv)
+
+    if args.batch_file:
+        return _run_batch_ai(args)
+    if not args.title:
+        parser.error("--title is required unless --batch-file is specified")
 
     xml_info = _fast_lookup_xml_game(args.collection, args.title, args.title)
     from_xml = xml_info is not None
