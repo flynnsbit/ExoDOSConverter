@@ -152,3 +152,46 @@ def test_choose_work_parent_uses_local_ssd_for_volumes_mount(tmp_path: Path):
             os.environ.pop("MISTER_WORK_DIR", None)
         else:
             os.environ["MISTER_WORK_DIR"] = old
+
+
+def test_fullscreen_ansi_recipe_and_mymenu_ini_patch(tmp_path: Path):
+    """fullscreen_ansi + overlay_delay round-trip through recipe YAML and MYMENU.INI patching."""
+    recipe_file = tmp_path / "fs.yaml"
+    recipe_file.write_text(
+        "name: ShowcasePack\n"
+        "games:\n"
+        "  - DOOM (1993)\n"
+        "  - Quake (1996)\n"
+        "options:\n"
+        "  fullscreen_ansi: true\n"
+        "  overlay_delay: 2\n",
+        encoding="utf-8",
+    )
+    loaded = load_recipe(recipe_file)
+    assert loaded.fullscreen_ansi is True
+    assert loaded.overlay_delay == 2
+
+    import ao486vhd
+    from logger import Logger
+
+    mymenu_dir = tmp_path / "mymenu"
+    mymenu_dir.mkdir()
+    (mymenu_dir / "MYMENU.INI").write_text(
+        "[MAIN]\r\nLFN=F\r\nDOLISTDRV=E\r\nFULLSCREENANSI=F\r\n",
+        encoding="latin-1",
+    )
+
+    builder = ao486vhd.Ao486VhdBuilder(
+        str(Path(__file__).resolve().parents[2]),
+        str(tmp_path),
+        "eXoDOS v6",
+        Logger(),
+        {"misterFullscreenAnsi": "true", "misterOverlayDelay": "2"},
+    )
+    builder.__patchMyMenuPayload__(str(mymenu_dir))
+    patched = (mymenu_dir / "MYMENU.INI").read_text(encoding="latin-1")
+    assert "FULLSCREENANSI=T" in patched
+    assert "OVERLAYDELAY=2" in patched
+    assert patched.count("FULLSCREENANSI=") == 1
+    assert "LFN=T" in patched
+    assert "DOLISTDRV=C" in patched

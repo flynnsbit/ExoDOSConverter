@@ -333,6 +333,16 @@ class Ao486VhdBuilder:
         foundLFN = False
         foundDriveList = False
         foundGamesDrv = False
+        foundFullscreenAnsi = False
+        foundOverlayDelay = False
+
+        fullscreenAnsiEnabled = str(
+            self.conversionConf.get('misterFullscreenAnsi', 'false') or 'false'
+        ).strip().lower() in ('1', 'true', 'yes', 'on')
+        try:
+            overlayDelayVal = max(1, int(str(self.conversionConf.get('misterOverlayDelay', '1') or '1').strip()))
+        except ValueError:
+            overlayDelayVal = 1
 
         for line in originalLines:
             # Single-VHD packs: never leave secondary-disk E: paths.
@@ -344,6 +354,12 @@ class Ao486VhdBuilder:
             elif re.match(r'^\s*DOLISTDRV\s*=', line, flags=re.IGNORECASE):
                 updatedLines.append('DOLISTDRV=C')
                 foundDriveList = True
+            elif re.match(r'^\s*FULLSCREENANSI\s*=', line, flags=re.IGNORECASE):
+                updatedLines.append('FULLSCREENANSI=%s' % ('T' if fullscreenAnsiEnabled else 'F'))
+                foundFullscreenAnsi = True
+            elif re.match(r'^\s*OVERLAYDELAY\s*=', line, flags=re.IGNORECASE):
+                updatedLines.append('OVERLAYDELAY=%i' % overlayDelayVal)
+                foundOverlayDelay = True
             elif re.match(r'^\s*DRV\s*=', line, flags=re.IGNORECASE):
                 # Keep only the GAMES drive on C:; drop dual-VHD E: drive entries.
                 if re.search(r'GAMES', line, flags=re.IGNORECASE):
@@ -360,6 +376,10 @@ class Ao486VhdBuilder:
             updatedLines.append('DOLISTDRV=C')
         if not foundGamesDrv:
             updatedLines.append('DRV = GAMES;C:\\GAMES\\')
+        if not foundFullscreenAnsi:
+            updatedLines.append('FULLSCREENANSI=%s' % ('T' if fullscreenAnsiEnabled else 'F'))
+        if not foundOverlayDelay:
+            updatedLines.append('OVERLAYDELAY=%i' % overlayDelayVal)
 
         self.__writeDosTextFile__(iniPath, updatedLines)
 

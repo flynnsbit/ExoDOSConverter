@@ -40,6 +40,9 @@ class PackRecipe:
     # "art" (stylized 90s ANSI art in README.ANS, full metadata in README2.ANS)
     # or "metadata" (metadata card in README.ANS, 90s art in README2.ANS).
     readme_preview_style: str = "art"
+    # Boot MyMenu into Fullscreen 80x25 ANSI Showcase with 1s auto-hiding game list overlay.
+    fullscreen_ansi: bool = False
+    overlay_delay: int = 1
     # None keeps the historical 64 MiB save buffer. 10 means add 10% of
     # the staged game bytes on top of that.
     save_buffer_percent: Optional[int] = None
@@ -63,6 +66,8 @@ class PackRecipe:
             long_game_folder=bool(self.long_game_folder),
             generate_readme_ans=bool(self.generate_readme_ans),
             readme_preview_style=_normalize_preview_style(self.readme_preview_style),
+            fullscreen_ansi=bool(self.fullscreen_ansi),
+            overlay_delay=max(1, int(self.overlay_delay or 1)),
             save_buffer_percent=self.save_buffer_percent,
         )
         # Always stage both trees for portability across hardware.
@@ -162,6 +167,13 @@ def load_recipe(path: str | Path) -> PackRecipe:
         generate_readme_ans=_as_bool(opts.get("generate_readme_ans"), True),
         readme_preview_style=_normalize_preview_style(
             opts.get("readme_preview_style", data.get("readme_preview_style", "art"))
+        ),
+        fullscreen_ansi=_as_bool(
+            opts.get("fullscreen_ansi", data.get("fullscreen_ansi")), False
+        ),
+        overlay_delay=max(
+            1,
+            int(opts.get("overlay_delay", data.get("overlay_delay", 1)) or 1),
         ),
         save_buffer_percent=_as_optional_percent(
             opts.get("save_buffer_percent", data.get("save_buffer_percent"))

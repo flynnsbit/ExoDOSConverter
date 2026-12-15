@@ -157,6 +157,8 @@ def build_from_recipe(recipe: PackRecipe) -> int:
             "misterGenerateReadmeAns", "true" if recipe.generate_readme_ans else "false"
         )
         state.setValue("misterReadmePreviewStyle", recipe.readme_preview_style)
+        state.setValue("misterFullscreenAnsi", "true" if recipe.fullscreen_ansi else "false")
+        state.setValue("misterOverlayDelay", str(recipe.overlay_delay))
         state.setValue("misterIncludeQemm", "true" if recipe.include_qemm else "false")
         state.setValue("misterPreferGus", "true" if recipe.prefer_gus else "false")
         state.setValue("misterTarget", recipe.target)
@@ -218,6 +220,8 @@ def build_from_recipe(recipe: PackRecipe) -> int:
                 "true" if recipe.generate_readme_ans else "false"
             )
             conf["misterReadmePreviewStyle"] = recipe.readme_preview_style
+            conf["misterFullscreenAnsi"] = "true" if recipe.fullscreen_ansi else "false"
+            conf["misterOverlayDelay"] = str(recipe.overlay_delay)
             conf["misterIncludeQemm"] = "true" if recipe.include_qemm else "false"
             conf["misterPreferGus"] = "true" if recipe.prefer_gus else "false"
             conf["misterAudio"] = recipe.audio  # sb | gus → AUTOEXEC audio block
