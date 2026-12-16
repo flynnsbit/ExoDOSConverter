@@ -305,3 +305,109 @@ def test_bats_and_mounts_skips_imgmount_unmount_and_keeps_own_cd(tmp_path: Path)
     assert imgtry_lines == ['CALL imgtry ide10 D "/cd/dw2/dw2.chd" "/cd/dw2/dw2.cue"']
     assert (out_dir / "cd" / "dw2" / "dw2.cue").is_file()
     assert (out_dir / "cd" / "dw2" / "dw2.bin").is_file()
+
+
+def test_autoexec_omits_ctmouse_wheel_probe_and_prevents_mymenu_fallthrough():
+    """CTMOUSE /O breaks INT 33h PS/2 detection in DOS/4GW games (Abuse, Caesar II, EOB3),
+    and exiting RUNMENU.BAT must not fall through to launch MyMenu again."""
+    _, aut_b = render_boot_files(
+        "msdos71", audio="sb", target="mister", include_qemm=True, launcher="mymenu"
+    )
+    aut = aut_b.decode("ascii")
+    assert "CTMOUSE.EXE /O" not in aut
+    assert "CTMOUSE.EXE" in aut
+    assert r"IF EXIST C:\RUNMENU.BAT GOTO END" in aut
+    assert r"IF EXIST C:\MYMENU\MENU.BAT GOTO END" in aut
+
+
+def test_subfolder_run_bat_and_hardcoded_c_paths_are_rewritten(tmp_path: Path):
+    """Nested <dosname>/run.bat (7th Guest, Descent, KQ6, SKY, etc.) must be sanitized,
+    IF %var%==val CONFIG -set must be rewritten, and hardcoded C:\\<dosname> in .ini/.cfg/.bat
+    must become relative `.` while leaving C:\\ULTRASND untouched."""
+    out_dir = tmp_path / "out"
+    game_dir = out_dir / "T7G.pc"
+    sub = game_dir / "T7G"
+    (sub / "SB16").mkdir(parents=True)
+    (game_dir / "ULTRASND").mkdir(parents=True)
+    (sub / "run.bat").write_text(
+        "@echo off\r\n"
+        "choice /C:12 /N Please Choose:\r\n"
+        'CONFIG -set "mididevice=default"\r\n'
+        "if %sound%==sb CONFIG -set mididevice=default\r\n"
+        "if %sound%==mt32 CONFIG -set mididevice=mt32\r\n"
+        "C:\\T7G\\t7g.exe\r\n",
+        encoding="latin-1",
+    )
+    (sub / "SB16" / "GROOVIE.INI").write_text("ProgDir=C:\\t7g\\\r\nAudio=C:\\T7G;D:\\\r\n", encoding="latin-1")
+    (game_dir / "ULTRASND" / "ULTRASND.INI").write_text("PatchDir=C:\\ULTRASND\\MIDI\\\r\n", encoding="latin-1")
+    (game_dir / "dosbox.bat").write_text("cd T7G\ncall run\n", encoding="ascii")
+
+    root = Path(__file__).resolve().parents[2]
+    g = _DummyGameGenerator("T7G", out_dir, game_dir, root)
+    mister.batsAndMounts(g)
+
+    sub_run = (sub / "run.bat").read_text(encoding="latin-1")
+    assert "jchoice /C:12 /N Please Choose:" in sub_run
+    assert 'REM CONFIG -set "mididevice=default"' in sub_run
+    assert "REM if %sound%==sb CONFIG -set mididevice=default" in sub_run
+    assert "if %sound%==mt32 mt32-pi -m -v" in sub_run
+    assert ".\\t7g.exe" in sub_run
+
+    groovie = (sub / "SB16" / "GROOVIE.INI").read_text(encoding="latin-1")
+    assert "ProgDir=.\\" in groovie
+    assert "Audio=.;D:\\" in groovie
+
+    # System ULTRASND path must NOT be touched
+    gus = (game_dir / "ULTRASND" / "ULTRASND.INI").read_text(encoding="latin-1")
+    assert "PatchDir=C:\\ULTRASND\\MIDI\\" in gus
+
+
+def test_copy_dot_backslash_and_drive_switch_c_paths_and_subst_letter(tmp_path: Path):
+    """Covers real MS-DOS 7.1 bugs caught by the AO486 QEMU sandbox:
+    - copy <src> .\\ -> copy <src> . (Space Quest V + 17 other games)
+    - SKY.BAT / DOTTA.BAT C:\\<dir> after D: switch -> C:. / C:.\\
+    - mount e .\\f -> subst e: .\\f (does not clobber CD drive D:)
+    - slowread commented out (Eye of the Beholder II)
+    - flattened `cd <dosname>` guarded with `if exist <dosname>\\NUL` (Lands of Lore)
+    """
+    out_dir = tmp_path / "out"
+    game_dir = out_dir / "TestGame.pc"
+    (game_dir / "f").mkdir(parents=True)
+    (game_dir / "SKY").mkdir(parents=True)
+    (game_dir / "DOTT" / "DOTT.CD").mkdir(parents=True)
+    (game_dir / "run.bat").write_text(
+        "@echo off\r\ncopy .\\sb16\\RESOURCE.CFG .\\\r\n",
+        encoding="latin-1",
+    )
+    (game_dir / "SKY" / "SKY.BAT").write_text("D:\r\nSKY CFG=C:\\SKY\r\n", encoding="latin-1")
+    (game_dir / "DOTT" / "DOTT.CD" / "DOTTA.BAT").write_text(
+        "if exist d:\\dott.exe d:\r\n:cd_found\r\nc:\\dott.cd\\tentacle.exe A\r\n",
+        encoding="latin-1",
+    )
+    (game_dir / "LOLCD.BAT").write_text("@echo off\r\ncd TestGame\r\nLOLCD\r\n", encoding="latin-1")
+    (game_dir / "dosbox.bat").write_text(
+        "mount e .\\f\nslowread\ncall run\n",
+        encoding="ascii",
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    g = _DummyGameGenerator("TestGame", out_dir, game_dir, root)
+    mister.batsAndMounts(g)
+
+    start_bat = (game_dir / "1_Start.bat").read_text(encoding="latin-1")
+    assert "subst e: .\\f" in start_bat.lower()
+    assert "subst d:" not in start_bat.lower()
+    assert "REM slowread" in start_bat
+
+    run_bat = (game_dir / "run.bat").read_text(encoding="latin-1")
+    assert "copy .\\sb16\\RESOURCE.CFG ." in run_bat
+    assert ".\\\r\n" not in run_bat
+
+    sky_bat = (game_dir / "SKY" / "SKY.BAT").read_text(encoding="latin-1")
+    assert "SKY CFG=C:." in sky_bat
+
+    dotta_bat = (game_dir / "DOTT" / "DOTT.CD" / "DOTTA.BAT").read_text(encoding="latin-1")
+    assert "C:.\\tentacle.exe A" in dotta_bat
+
+    lol_bat = (game_dir / "LOLCD.BAT").read_text(encoding="latin-1")
+    assert "if exist TestGame\\NUL cd TestGame" in lol_bat

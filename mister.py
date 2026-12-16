@@ -199,6 +199,9 @@ def batsAndMounts(gGator):
             elif line.lower() in ['d:', 'f:', 'g:', 'h:', 'i:', 'j:', 'k:']:
                 # Single-VHD packs mount CD-ROM as D: via SHSUCDX /L:D.
                 launchBat.write('d:\n')
+            elif line.lower() == 'slowread' or line.lower().startswith('slowread '):
+                # DOSBox-only disk speed limiter utility; not present in native DOS.
+                launchBat.write('REM ' + line + '\n')
             elif line.lower().startswith('config '):
                 launchBat.write(convertSoundConfig(line) + '\n')
             elif line.lower() == 'call run' or line.lower() == 'call run.bat':
@@ -223,65 +226,247 @@ def batsAndMounts(gGator):
     # cds into it (MyMenu CWD is the LFN folder, not the dosname subfolder).
     ensure_cwd_is_game_payload(gGator)
 
+    # Always sanitize every run.bat (root AND nested payload subdirs like T7G/, DESCENT/,
+    # KQ6CD/, DOTT/, SKY/, etc.) even when 1_Start.bat calls `run` inside a subdir.
+    handleRunBat(gGator)
+
+    # Rewrite DOSBox-era hardcoded `C:\<dosname>` paths in .bat/.ini/.cfg to relative `.`
+    # (MiSTer packs place games under C:\GAMES\<Title (Year)>\, never C:\<dosname>\).
+    rewriteHardcodedGameRootPaths(gGator)
+
     # Phase D5 rules engine: rewrite imgset for pack target (R1),
     # pause -> @jchoice (R2), drop dummy directory-unmount lines.
     # target: mister (imgtry) | picogus/picoide (PGUSCD) | picomem (PMCD stub)
     conf = getattr(gGator, 'conversionConf', None) or {}
     pack_target = str(conf.get('misterTarget', 'mister') or 'mister').strip().lower()
-    for bat_name in ('1_Start.bat', '3_Setup.bat', 'run.bat'):
-        bat_path = os.path.join(gGator.getLocalGameOutputDir(), bat_name)
-        if not os.path.isfile(bat_path):
-            # run.bat for many games is in the data subdir, not the game output root
-            bat_path = os.path.join(gGator.getLocalGameDataOutputDir(), bat_name)
-        if os.path.isfile(bat_path):
-            n_in, n_out, n_dropped = misterbatrules.apply_rules_to_file(
-                bat_path, target=pack_target
-            )
-            if n_dropped > 0:
-                gGator.logger.log(
-                    "      rules: dropped %i dummy imgset lines from %s"
-                    % (n_dropped, bat_name))
+    bat_targets = []
+    for bat_name in ('1_Start.bat', '3_Setup.bat'):
+        p = os.path.join(gGator.getLocalGameOutputDir(), bat_name)
+        if os.path.isfile(p):
+            bat_targets.append((bat_name, p))
+    for rp in _findAllRunBats(gGator):
+        bat_targets.append((os.path.relpath(rp, gGator.getLocalGameOutputDir()), rp))
+    for bat_label, bat_path in bat_targets:
+        n_in, n_out, n_dropped = misterbatrules.apply_rules_to_file(
+            bat_path, target=pack_target
+        )
+        if n_dropped > 0:
+            gGator.logger.log(
+                "      rules: dropped %i dummy imgset lines from %s"
+                % (n_dropped, bat_label))
 
 
-# Treat run.bat command inside game directory
+_SYSTEM_DOS_ROOTS = frozenset({
+    'dos', 'drivers', 'ultrasnd', 'games', 'mymenu', 'tmp', 'temp',
+    'qemm', 'picomem', 'utils', 'windows', 'win', 'cd', 'floppy',
+    'sound', 'sb16', 'mt32', 'sc55', 'gus', 'adlib',
+})
+
+
+def _findAllRunBats(gGator, max_depth=2):
+    """Find every run.bat under the game output dir (case-insensitive) up to max_depth."""
+    found = []
+    seen = set()
+    roots = []
+    for getter in (gGator.getLocalGameOutputDir, gGator.getLocalGameDataOutputDir):
+        try:
+            d = getter()
+        except Exception:
+            d = None
+        if d and os.path.isdir(d):
+            rp = os.path.realpath(d)
+            if rp not in roots:
+                roots.append(rp)
+    for base in roots:
+        for cur, dirs, files in os.walk(base):
+            rel = os.path.relpath(cur, base)
+            depth = 0 if rel == '.' else rel.count(os.sep) + 1
+            if depth >= max_depth:
+                dirs[:] = []
+            # Skip ULTRASND / CD image folders
+            dirs[:] = [d for d in dirs if d.lower() not in ('ultrasnd', 'cd')]
+            for fn in files:
+                if fn.lower() == 'run.bat':
+                    full = os.path.join(cur, fn)
+                    rf = os.path.realpath(full)
+                    if rf not in seen:
+                        seen.add(rf)
+                        found.append(full)
+    return found
+
+
+def rewriteHardcodedGameRootPaths(gGator):
+    """Rewrite DOSBox-assumed hardcoded C:\\<game_dir> paths in .bat/.cfg/.ini to relative `.`."""
+    game_out = gGator.getLocalGameOutputDir()
+    if not os.path.isdir(game_out):
+        return
+
+    # Collect candidate DOSBox root folder names belonging to this game:
+    # the game's dosName plus depth-1 and depth-2 subdirectories under game_out
+    # (e.g. T7G, KQ6CD, GK2DOS, SKY, DOTT.CD inside DOTT/).
+    candidates = set()
+    game_obj = getattr(gGator, 'game', None)
+    dosname = getattr(game_obj, 'dosName', '') or (game_obj if isinstance(game_obj, str) else '')
+    if dosname and dosname.lower() not in _SYSTEM_DOS_ROOTS:
+        candidates.add(dosname)
+    for cur, dirs, _files in os.walk(game_out):
+        rel = os.path.relpath(cur, game_out)
+        depth = 0 if rel == '.' else rel.count(os.sep) + 1
+        dirs[:] = [d for d in dirs if d.lower() not in _SYSTEM_DOS_ROOTS]
+        for d in dirs:
+            candidates.add(d)
+        if depth >= 1:
+            dirs[:] = []
+    if not candidates:
+        return
+
+    # Longest names first so e.g. QG4CDe matches before QG4CD
+    ordered = sorted(candidates, key=len, reverse=True)
+    pat_slash = re.compile(
+        r'(?<![A-Za-z0-9_])C:\\(?:' + '|'.join(re.escape(c) for c in ordered) + r')\\',
+        re.IGNORECASE,
+    )
+    pat_bare = re.compile(
+        r'(?<![A-Za-z0-9_])C:\\(?:' + '|'.join(re.escape(c) for c in ordered) + r')(?=$|[\s;,)"\'])',
+        re.IGNORECASE,
+    )
+    copy_dot_slash_re = re.compile(r'^(\s*(?:@\s*)?copy\s+.+\s+)\.\\(\s*)$', re.IGNORECASE)
+    cd_line_re = re.compile(r'^(\s*(?:@\s*)?cd\s+)([A-Za-z0-9_.\-]+)(\s*)$', re.IGNORECASE)
+    abs_cd_re = re.compile(
+        r'^(\s*(?:@\s*)?cd\s+)\\(' + '|'.join(re.escape(c) for c in ordered) + r')\\(.+)$',
+        re.IGNORECASE,
+    )
+
+    rewritten_count = 0
+    for cur, dirs, files in os.walk(game_out):
+        dirs[:] = [d for d in dirs if d.lower() not in ('ultrasnd', 'cd', 'windows')]
+        existing_subdirs = {d.lower() for d in dirs}
+        for fn in files:
+            low = fn.lower()
+            if not low.endswith(('.bat', '.cfg', '.ini')) or low == 'dosbox.cfg':
+                continue
+            full = os.path.join(cur, fn)
+            try:
+                sz = os.path.getsize(full)
+                if sz == 0 or sz > 65536:
+                    continue
+                raw = open(full, 'rb').read()
+            except OSError:
+                continue
+            # Skip binary .cfg files (e.g. Miles SOUND.CFG)
+            if b'\x00' in raw[:512]:
+                continue
+            text = raw.decode('latin-1')
+
+            if low.endswith('.bat'):
+                # In .bat files:
+                # 1) When on C:, rewrite C:\<subdir>\ -> .\ and C:\<subdir> -> .
+                # 2) When on another drive (e.g. after `D:` in SKY.BAT / DOTTA.BAT),
+                #    use MS-DOS per-drive CWD syntax `C:.\` / `C:.`!
+                # 3) Fix `copy <src> .\` -> `copy <src> .` (MS-DOS 7.1 COMMAND.COM
+                #    rejects trailing backslash on `.` destination).
+                # 4) Guard `cd <dosname>` when <dosname>/ was flattened away (e.g. LOLCD.BAT).
+                out_lines = []
+                file_switches_drive = bool(
+                    re.search(r'(?:^|\s)[d-z]:(?:\s|$)', text, re.IGNORECASE | re.MULTILINE)
+                )
+                on_other_drive = False
+                changed = False
+                for ln in text.splitlines(keepends=True):
+                    eol = '\r\n' if ln.endswith('\r\n') else ('\n' if ln.endswith('\n') else '')
+                    core = ln[:-len(eol)] if eol else ln
+                    s = core.strip().lower()
+                    if re.match(r'^[d-z]:$', s) or re.search(r'\s[d-z]:$', s):
+                        on_other_drive = True
+                    elif s == 'c:':
+                        on_other_drive = False
+
+                    new_core = core
+                    if 'c:\\' in new_core.lower():
+                        if on_other_drive or file_switches_drive:
+                            new_core = pat_slash.sub('C:.\\\\', new_core)
+                            new_core = pat_bare.sub('C:.', new_core)
+                        else:
+                            new_core = pat_slash.sub('.\\\\', new_core)
+                            new_core = pat_bare.sub('.', new_core)
+
+                    m_cp = copy_dot_slash_re.match(new_core)
+                    if m_cp:
+                        new_core = m_cp.group(1) + '.' + m_cp.group(2)
+
+                    # Rewrite absolute DOSBox root `CD \<subdir>\<rest>` (e.g. Gob3 `CD \COKTEL\GOB3`)
+                    # when the batch file already resides inside `<subdir>`.
+                    m_acd = abs_cd_re.match(new_core)
+                    if m_acd and os.path.basename(cur).lower() == m_acd.group(2).lower():
+                        new_core = m_acd.group(1) + m_acd.group(3)
+
+                    if (
+                        not on_other_drive
+                        and os.path.realpath(cur) == os.path.realpath(game_out)
+                        and dosname
+                    ):
+                        m_cd = cd_line_re.match(new_core)
+                        if (
+                            m_cd
+                            and m_cd.group(2).lower() == dosname.lower()
+                            and m_cd.group(2).lower() not in existing_subdirs
+                        ):
+                            new_core = 'if exist %s\\NUL %s%s%s' % (
+                                m_cd.group(2), m_cd.group(1), m_cd.group(2), m_cd.group(3)
+                            )
+
+                    if new_core != core:
+                        changed = True
+                    out_lines.append(new_core + eol)
+                new_text = ''.join(out_lines)
+            else:
+                if 'c:\\' not in text.lower():
+                    continue
+                new_text = pat_slash.sub('.\\\\', text)
+                new_text = pat_bare.sub('.', new_text)
+                changed = new_text != text
+
+            if changed:
+                with open(full, 'wb') as fh:
+                    fh.write(new_text.encode('latin-1'))
+                rewritten_count += 1
+    if rewritten_count > 0:
+        gGator.logger.log(
+            '      rewrote hardcoded C:\\<dosname> paths in %i config/batch file(s)' % rewritten_count
+        )
+
+
+# Treat run.bat command(s) inside game directory and nested payload subdirs
 def handleRunBat(gGator):
-    runBat = os.path.join(gGator.getLocalGameDataOutputDir(), 'run.bat')
-    if not os.path.exists(runBat):
-        # Case-insensitive lookup on macOS/Linux
-        dataDir = gGator.getLocalGameDataOutputDir()
-        if os.path.isdir(dataDir):
-            for entry in os.listdir(dataDir):
-                if entry.lower() == 'run.bat':
-                    runBat = os.path.join(dataDir, entry)
-                    break
-    if os.path.exists(runBat):
-        runFile = open(runBat, 'r', encoding='latin-1', errors='replace')
-        runFileClone = open(runBat + '1', 'w', encoding='latin-1', newline='\r\n')
-        # Clone run.bat and rewrite DOSBox-only commands (imgmount, CONFIG -set, bare choice)
-        # Add some hardcoded lines which are impossible to handle generically
-        handled = {
-            'imgmount d ".\\cd\\comma2.iso" ".\\cd\\comma1.iso" ".\\cd\\cover3.cue" -t cdrom': 'imgset ide10 "/cd/comcon/comma2.iso"',
-            'imgmount d ".\\cd\\cover3.cue" ".\\cd\\comma2.iso" ".\\cd\\comma1.iso" -t cdrom': 'imgset ide10 "/cd/comcon/cover3.cue"',
-            'imgmount d ".\\cd\\redal2.iso" ".\\cd\\redal1.iso" ".\\cd\\redal3.cue" ".\\cd\\redal4.cue" -t cdrom':
-                'imgset ide10 "/cd/comconra/redal2.iso"',
-            'imgmount d ".\\cd\\redal4.cue" ".\\cd\\redal1.iso" ".\\cd\\redal2.iso" ".\\cd\\redal3.cue" -t cdrom':
-                'imgset ide10 "/cd/comconra/redal4.cue"',
-            'imgmount d ".\\cd\\redal3.cue" ".\\cd\\redal1.iso" ".\\cd\\redal2.iso" ".\\cd\\redal4.cue" -t cdrom':
-                'imgset ide10 "/cd/comconra/redal3.cue"',
-            'imgmount d .\\cd\\redal4.cue -t cdrom': 'imgset ide10 "/cd/comconra/redal4.cue"'
-        }
-        if_prefix_re = re.compile(r'^(if\s+(?:not\s+)?exist\s+\S+\s+)(.+)$', re.IGNORECASE)
-        for rawline in runFile.readlines():
-            cmdline = rawline.lstrip('@ ').rstrip(' \n\r')
-            rewritten = _rewriteRunBatLine(cmdline, handled, if_prefix_re, gGator)
-            runFileClone.write(rewritten.rstrip('\r\n') + '\n')
-        runFileClone.close()
-        runFile.close()
-        # Delete runbat and rename runbat clone to runbat
+    runBats = _findAllRunBats(gGator)
+    if not runBats:
+        return
+    # Add some hardcoded lines which are impossible to handle generically
+    handled = {
+        'imgmount d ".\\cd\\comma2.iso" ".\\cd\\comma1.iso" ".\\cd\\cover3.cue" -t cdrom': 'imgset ide10 "/cd/comcon/comma2.iso"',
+        'imgmount d ".\\cd\\cover3.cue" ".\\cd\\comma2.iso" ".\\cd\\comma1.iso" -t cdrom': 'imgset ide10 "/cd/comcon/cover3.cue"',
+        'imgmount d ".\\cd\\redal2.iso" ".\\cd\\redal1.iso" ".\\cd\\redal3.cue" ".\\cd\\redal4.cue" -t cdrom':
+            'imgset ide10 "/cd/comconra/redal2.iso"',
+        'imgmount d ".\\cd\\redal4.cue" ".\\cd\\redal1.iso" ".\\cd\\redal2.iso" ".\\cd\\redal3.cue" -t cdrom':
+            'imgset ide10 "/cd/comconra/redal4.cue"',
+        'imgmount d ".\\cd\\redal3.cue" ".\\cd\\redal1.iso" ".\\cd\\redal2.iso" ".\\cd\\redal4.cue" -t cdrom':
+            'imgset ide10 "/cd/comconra/redal3.cue"',
+        'imgmount d .\\cd\\redal4.cue -t cdrom': 'imgset ide10 "/cd/comconra/redal4.cue"'
+    }
+    if_prefix_re = re.compile(
+        r'^(if\s+(?:not\s+)?(?:exist\s+\S+|\S+\s*==\s*\S+)\s+)(.+)$',
+        re.IGNORECASE,
+    )
+    for runBat in runBats:
+        with open(runBat, 'r', encoding='latin-1', errors='replace') as runFile:
+            raw_lines = runFile.readlines()
+        with open(runBat + '1', 'w', encoding='latin-1', newline='\r\n') as runFileClone:
+            for rawline in raw_lines:
+                cmdline = rawline.lstrip('@ ').rstrip(' \n\r')
+                rewritten = _rewriteRunBatLine(cmdline, handled, if_prefix_re, gGator)
+                runFileClone.write(rewritten.rstrip('\r\n') + '\n')
         os.remove(runBat)
         os.rename(runBat + '1', runBat)
-    else:
-        gGator.logger.log('    <WARNING> run.bat not found', gGator.logger.WARNING)
 
 
 def _rewriteRunBatLine(cmdline, handled, if_prefix_re, gGator):
@@ -310,6 +495,9 @@ def _rewriteRunBatLine(cmdline, handled, if_prefix_re, gGator):
         if converted.startswith('REM '):
             return 'REM ' + cmdline
         return prefix + converted
+    # MS-DOS 7.1 COMMAND.COM fails on `copy <src> .\` (trailing backslash on `.`)
+    if low.startswith('copy ') and body.rstrip().endswith(' .\\'):
+        return prefix + body.rstrip()[:-1]
     return cmdline
 
 
@@ -377,12 +565,13 @@ def handlesFileType(line, pathPos, gGator):
                     convertFloppy(sibling, gGator, params[1].lower(), emit_command=False)
                     i = i + 1
             return misterCommand
-        else:  # Treat default version as cd
+        else:  # Treat default version as cd / mounted folder
             localPath = locateMountedFiles(path, gGator)
-            if params[1].rstrip('\n\r ').lower() == 'c':
+            drv_letter = params[1].rstrip('\n\r ').lower()
+            if drv_letter == 'c':
                 return convertBootDisk(localPath, gGator)
             else:
-                return convertCD(localPath, gGator)
+                return convertCD(localPath, gGator, drv_letter)
     else:  # Boot command
         localPath = locateMountedFiles(path, gGator)
         return convertFloppy(localPath, gGator, 'a')
@@ -503,7 +692,7 @@ def convertCD(localPath, gGator, letter='d'):
     os.makedirs(os.path.join(gGator.outputDir, 'cd'), exist_ok=True)
 
     if os.path.isdir(localPath):
-        return convertMountedFolder('d', localPath, gGator)
+        return convertMountedFolder(letter, localPath, gGator)
     else:
         gameCDDir = os.path.join(gGator.outputDir, 'cd', gGator.game)
         # Move cds file
@@ -660,7 +849,16 @@ def convertMountedFolder(letter, localPath, gGator):
     localPath = localPath.rstrip('\\/')
     base = ntpath.basename(localPath)
     gGator.logger.log("      subst folder %s as %s:" % (base, letter))
-    rel = base if gGator.isWin3x() else (gGator.game + '\\' + base)
+    game_out = gGator.getLocalGameOutputDir()
+    try:
+        rel_fs = os.path.relpath(localPath, game_out)
+    except ValueError:
+        rel_fs = ''
+    if rel_fs and not rel_fs.startswith('..'):
+        rel = rel_fs.replace('/', '\\')
+    else:
+        is_win = gGator.isWin3x() if callable(gGator.isWin3x) else bool(gGator.isWin3x)
+        rel = base if is_win else (gGator.game + '\\' + base)
     return 'subst ' + letter + ': /d\nsubst ' + letter + ': .\\' + rel + '\n'
 
 

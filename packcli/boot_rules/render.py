@@ -307,7 +307,7 @@ def _autoexec_config_branches(cap: DosCapabilities, lh: str) -> List[str]:
         "",
         ":QEMM",
         r"IF EXIST C:\DRIVERS\SHSUCDX.COM C:\QEMM\LOADHI /RF C:\DRIVERS\SHSUCDX.COM /D:IDE-CD /L:D /V /C",
-        r"IF EXIST C:\DRIVERS\CUTEPACK\CTMOUSE.EXE C:\QEMM\LOADHI /RF C:\DRIVERS\CUTEPACK\CTMOUSE.EXE /O",
+        r"IF EXIST C:\DRIVERS\CUTEPACK\CTMOUSE.EXE C:\QEMM\LOADHI /RF C:\DRIVERS\CUTEPACK\CTMOUSE.EXE",
         "GOTO POSTDRV",
         "",
         ":EXTENDED",
@@ -320,7 +320,7 @@ def _autoexec_config_branches(cap: DosCapabilities, lh: str) -> List[str]:
         "",
         ":CLEAN",
         r"IF EXIST C:\DRIVERS\SHSUCDX.COM C:\DRIVERS\SHSUCDX.COM /D:IDE-CD /L:D /V /C",
-        r"IF EXIST C:\DRIVERS\CUTEPACK\CTMOUSE.EXE C:\DRIVERS\CUTEPACK\CTMOUSE.EXE /O",
+        r"IF EXIST C:\DRIVERS\CUTEPACK\CTMOUSE.EXE C:\DRIVERS\CUTEPACK\CTMOUSE.EXE",
         "@ECHO.",
         "@ECHO CLEAN profile: MyMenu not auto-loaded.",
         "GOTO END",
@@ -352,14 +352,14 @@ def _autoexec_common(
                     "  ", " "
                 )
             )
-    # mouse
+    # mouse (avoid /O wheel probe which can hang or break INT 33h in DOS/4GW games)
     if use_qemm:
         lines.append(
-            r"IF EXIST C:\DRIVERS\CUTEPACK\CTMOUSE.EXE C:\QEMM\LOADHI /RF C:\DRIVERS\CUTEPACK\CTMOUSE.EXE /O"
+            r"IF EXIST C:\DRIVERS\CUTEPACK\CTMOUSE.EXE C:\QEMM\LOADHI /RF C:\DRIVERS\CUTEPACK\CTMOUSE.EXE"
         )
     else:
         lines.append(
-            f"IF EXIST C:\\DRIVERS\\CUTEPACK\\CTMOUSE.EXE {lh}C:\\DRIVERS\\CUTEPACK\\CTMOUSE.EXE /O".replace(
+            f"IF EXIST C:\\DRIVERS\\CUTEPACK\\CTMOUSE.EXE {lh}C:\\DRIVERS\\CUTEPACK\\CTMOUSE.EXE".replace(
                 "  ", " "
             )
         )
@@ -385,7 +385,9 @@ def _autoexec_common(
             [
                 r"REM --- MyMenu (exit returns to DOS prompt; no remenu loop) ---",
                 r"IF EXIST C:\RUNMENU.BAT CALL C:\RUNMENU.BAT",
+                r"IF EXIST C:\RUNMENU.BAT GOTO END",
                 r"IF EXIST C:\MYMENU\MENU.BAT CALL C:\MYMENU\MENU.BAT",
+                r"IF EXIST C:\MYMENU\MENU.BAT GOTO END",
                 r"IF EXIST C:\MYMENU\MYMENU.EXE C:\MYMENU\MYMENU.EXE C:\GAMES",
             ]
         )
