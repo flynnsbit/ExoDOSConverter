@@ -43,9 +43,18 @@ def test_imgtry_bat_exists_and_uses_imgset_and_chkdrv():
     root = Path(__file__).resolve().parents[2]
     imgtry = root / "data" / "mister" / "IMGTRY.BAT"
     assert imgtry.is_file()
-    text = imgtry.read_text(encoding="ascii")
+    raw = imgtry.read_bytes()
+    # MS-DOS COMMAND.COM requires strict CRLF line endings for GOTO labels
+    assert raw.count(b"\r\n") == raw.count(b"\n") and raw.count(b"\r\n") > 5
+    text = raw.decode("ascii")
     assert r"C:\DRIVERS\IMGSET.EXE" in text
     assert r"C:\DRIVERS\CHKDRV.EXE" in text
+    # Bracketed empty checks avoid double-quoting when %3/%4 are already quoted
+    assert "IF [%3]==[]" in text
+    assert "IF [%4]==[]" in text
+    for bat in (root / "data" / "native" / "hw").glob("*.BAT"):
+        b = bat.read_bytes()
+        assert b.count(b"\r\n") == b.count(b"\n"), f"{bat} must use DOS CRLF"
 
 
 def test_misterbatrules_cd_chd_fallback_and_floppy_direct():
