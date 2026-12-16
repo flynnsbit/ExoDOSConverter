@@ -740,6 +740,76 @@ class DosforgeVhdBuilder:
         if str(fatFormat).lower() == 'fat32':
             self._fixFat32FsInfo(vhdPath)
 
+        # Stage root-level 8.3 pointer files (e.g. TIE Fighter Collector's CD `C:\TIE.CD`)
+        self._stageRootPointerFiles(vhdPath, payloadDir, fatFormat)
+
+    def _stageRootPointerFiles(self, vhdPath, payloadDir, fatFormat):
+        """Stage root-level 8.3 path pointer files (like LucasArts `C:\\TIE.CD`)
+        when a game directory contains a `TIE.CD` single-line path file (e.g. `C:\\TIECD`).
+
+        Because MiSTer packs place games under `C:\\GAMES\\<Game Name>\\`, the original
+        eXoDOS root file `C:\\TIE.CD` ends up inside the game folder still pointing at
+        `C:\\TIECD`, causing `TIECD\\TIE.EXE` to launch `INSTALL.EXE`. Writing the exact
+        FAT 8.3 short path (`C:\\GAMES\\<SHORT>\\TIECD`, no spaces/newline) to `C:\\TIE.CD`
+        fixes native DOS / MiSTer AO486 launch cleanly.
+        """
+        games_dir = os.path.join(payloadDir, 'GAMES')
+        if not os.path.isdir(games_dir):
+            return
+        tie_games = []
+        for entry in os.listdir(games_dir):
+            gpath = os.path.join(games_dir, entry)
+            tie_cd = os.path.join(gpath, 'TIE.CD')
+            if os.path.isfile(tie_cd) and os.path.getsize(tie_cd) <= 128:
+                raw = open(tie_cd, 'rb').read().strip().decode('ascii', errors='ignore')
+                if raw.upper().startswith('C:\\'):
+                    sub = raw[3:].strip('\\')
+                    if sub and os.path.isdir(os.path.join(gpath, sub)):
+                        tie_games.append((entry, sub))
+        if not tie_games:
+            return
+        mdir_bin = shutil.which('mdir')
+        mcopy_bin = shutil.which('mcopy')
+        if not (mdir_bin and mcopy_bin):
+            return
+        try:
+            with open(vhdPath, 'rb') as fh:
+                mbr = fh.read(512)
+            part_lba = 0
+            for idx in range(4):
+                ent = mbr[446 + idx * 16:462 + idx * 16]
+                if ent[4] in (0x04, 0x06, 0x0B, 0x0C, 0x0E):
+                    part_lba = struct.unpack_from('<I', ent, 8)[0]
+                    break
+            if part_lba == 0:
+                return
+            img_spec = '%s@@%d' % (vhdPath, part_lba * 512)
+            out = subprocess.check_output([mdir_bin, '-i', img_spec, '::/GAMES'], text=True, errors='replace')
+            for gname, sub in tie_games:
+                short_name = ''
+                for ln in out.splitlines():
+                    if gname in ln:
+                        short_name = ln.split()[0]
+                        break
+                if not short_name:
+                    continue
+                target_path = ('C:\\GAMES\\%s\\%s' % (short_name, sub)).encode('ascii')
+                with tempfile.NamedTemporaryFile('wb', delete=False) as tf:
+                    tf.write(target_path)
+                    tmp = tf.name
+                try:
+                    subprocess.run([mcopy_bin, '-o', '-i', img_spec, tmp, '::/TIE.CD'], check=True)
+                    self.logger.log('  Staged root pointer C:\\TIE.CD -> %s' % target_path.decode('ascii'))
+                finally:
+                    os.unlink(tmp)
+            if str(fatFormat).lower() == 'fat32':
+                self._fixFat32FsInfo(vhdPath)
+        except Exception as exc:
+            self.logger.log(
+                '  <WARNING> root pointer staging skipped: %s' % exc,
+                self.logger.WARNING,
+            )
+
     def _fixFat32FsInfo(self, vhdPath):
         """Recompute valid FAT32 FSInfo free-cluster count after mtools population.
 
