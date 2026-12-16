@@ -2711,8 +2711,8 @@ def _call_antigravity_cli_image(
     if "Authentication required" in combined or "Please sign in" in combined:
         raise RuntimeError("Antigravity CLI needs sign-in once. Run 'agy login' in Terminal, then retry.")
 
-    # 1) Prefer any explicit existing image path echoed by agy stdout
-    for m in re.finditer(r"(/[^\s\"'<>|]+\.(?:jpg|jpeg|png))", out_txt, flags=re.IGNORECASE):
+    # 1) Prefer any explicit existing image path echoed by agy stdout or stderr
+    for m in re.finditer(r"(/[^\s\"'<>|`()\[\]]+\.(?:jpg|jpeg|png))", combined, flags=re.IGNORECASE):
         cand = m.group(1).rstrip(".,);:")
         if os.path.isfile(cand) and cand != box_art_path:
             detected_path = cand

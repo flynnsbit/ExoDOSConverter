@@ -221,3 +221,78 @@ def test_blood_conditional_imgmount_and_cue_bin_move(tmp_path: Path):
     assert "REM imgmount -u d" in run_bat
     assert (out_dir / "cd" / "Blood" / "BLOODCD1.cue").is_file()
     assert (out_dir / "cd" / "Blood" / "TRACK_DATA.BIN").is_file()
+
+
+def test_ensure_cwd_skips_when_run_bat_is_in_game_root(tmp_path: Path):
+    """Games with a same-named inner subdir (MK2/MK2, Darkseed/DARKSEED, SQ4/SQ4)
+    whose run.bat sits in the flattened root must NOT get a spurious 'cd <dosname>'."""
+    out_dir = tmp_path / "out"
+    game_dir = out_dir / "MK2.pc"
+    (game_dir / "MK2").mkdir(parents=True)
+    (game_dir / "run.bat").write_text("@echo off\r\ncd mk2\r\nmk2.exe\r\n", encoding="ascii")
+    (game_dir / "dosbox.bat").write_text("call run\n", encoding="ascii")
+
+    root = Path(__file__).resolve().parents[2]
+    g = _DummyGameGenerator("MK2", out_dir, game_dir, root)
+    mister.batsAndMounts(g)
+
+    start_lines = [ln.strip().lower() for ln in (game_dir / "1_Start.bat").read_text(encoding="latin-1").splitlines() if ln.strip()]
+    assert "cd mk2" not in start_lines
+    assert "call run" in start_lines
+
+
+def test_ensure_cwd_skips_when_already_cding_into_dosname_subpath(tmp_path: Path):
+    """Wolf3D-style 'cd .\\Wolf3D\\wolf3d' must not get another 'cd Wolf3D' prepended."""
+    out_dir = tmp_path / "out"
+    game_dir = out_dir / "Wolf3D.pc"
+    (game_dir / "WOLF3D" / "WOLF3D").mkdir(parents=True)
+    (game_dir / "dosbox.bat").write_text("cd .\\Wolf3D\\wolf3d\nwolf3d\n", encoding="ascii")
+
+    root = Path(__file__).resolve().parents[2]
+    g = _DummyGameGenerator("Wolf3D", out_dir, game_dir, root)
+    mister.batsAndMounts(g)
+
+    start_lines = [ln.strip().lower() for ln in (game_dir / "1_Start.bat").read_text(encoding="latin-1").splitlines() if ln.strip()]
+    assert start_lines == [r"cd .\wolf3d\wolf3d", "wolf3d"]
+
+
+def test_ensure_cwd_still_injects_when_flatten_did_not_run(tmp_path: Path):
+    """When payload truly only exists inside <dosname>/ (no run.bat/exe in root), still inject cd."""
+    out_dir = tmp_path / "out"
+    game_dir = out_dir / "Doom.pc"
+    (game_dir / "DOOM").mkdir(parents=True)
+    (game_dir / "DOOM" / "DOOM.EXE").write_bytes(b"MZ")
+    (game_dir / "dosbox.bat").write_text("doom\n", encoding="ascii")
+
+    root = Path(__file__).resolve().parents[2]
+    g = _DummyGameGenerator("DOOM", out_dir, game_dir, root)
+    mister.batsAndMounts(g)
+
+    start_lines = [ln.strip().lower() for ln in (game_dir / "1_Start.bat").read_text(encoding="latin-1").splitlines() if ln.strip()]
+    assert start_lines == ["cd doom", "doom"]
+
+
+def test_bats_and_mounts_skips_imgmount_unmount_and_keeps_own_cd(tmp_path: Path):
+    """imgmount -u d must not emit duplicate imgset lines, and a game that stages
+    its own disc (e.g. KQ5 or dw2 with local disc) must mount its own /cd/<game>/."""
+    out_dir = tmp_path / "out"
+    game_dir = out_dir / "dw2.pc"
+    cd_dir = game_dir / "CD"
+    cd_dir.mkdir(parents=True)
+    (cd_dir / "dw2.cue").write_text('FILE "dw2.bin" BINARY\n  TRACK 01 MODE1/2352\n', encoding="ascii")
+    (cd_dir / "dw2.bin").write_bytes(b"disc")
+    (game_dir / "run.bat").write_text("@echo off\r\ndw2.exe\r\n", encoding="ascii")
+    (game_dir / "dosbox.bat").write_text(
+        "imgmount -u d\nimgmount d .\\CD\\dw2.cue -t cdrom\ncall run\n",
+        encoding="ascii",
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    g = _DummyGameGenerator("dw2", out_dir, game_dir, root)
+    mister.batsAndMounts(g)
+
+    start_bat = (game_dir / "1_Start.bat").read_text(encoding="latin-1")
+    imgtry_lines = [ln.strip() for ln in start_bat.splitlines() if "imgtry" in ln.lower()]
+    assert imgtry_lines == ['CALL imgtry ide10 D "/cd/dw2/dw2.chd" "/cd/dw2/dw2.cue"']
+    assert (out_dir / "cd" / "dw2" / "dw2.cue").is_file()
+    assert (out_dir / "cd" / "dw2" / "dw2.bin").is_file()

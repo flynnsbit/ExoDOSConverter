@@ -44,6 +44,16 @@ def ensure_cwd_is_game_payload(gGator):
     Safety net when zip flatten did not run. eXoDOS mounts C: at the dosname
     folder; MyMenu starts with CWD at the LFN parent, so relative EXE lines in
     1_Start.bat miss the payload without this cd.
+
+    Guards against false positives when flatten ALREADY succeeded and the game
+    merely contains an inner subfolder sharing the same name as ``dosname``
+    (e.g. MK2/MK2, Darkseed/DARKSEED, SQ4/SQ4, LSL6CD/LSL6CD, QG4CD/QG4CD,
+    StarCon2/starcon2, Wolf3D/WOLF3D):
+      1. If 1_Start.bat already ``cd``s into ``<dosname>`` or a subpath under
+         it (e.g. ``cd .\\Wolf3D\\wolf3d``), do not inject another ``cd``.
+      2. If 1_Start.bat's first relative ``cd`` target or executable/batch
+         target (e.g. ``call run`` -> ``run.bat``) already exists in
+         ``game_root``, the payload is already at ``game_root`` — do not inject.
     """
     game_root = gGator.getLocalGameOutputDir()
     dosname = gGator.game
@@ -55,15 +65,84 @@ def ensure_cwd_is_game_payload(gGator):
         return
     with open(start_path, 'r', encoding='utf-8', errors='replace') as fh:
         lines = fh.readlines()
-    # Already has a cd into dosname (any case, optional quotes)
+
+    dos_l = dosname.lower()
+    root_entries = set()
+    root_files = set()
+    try:
+        for entry in os.listdir(game_root):
+            el = entry.lower()
+            root_entries.add(el)
+            if os.path.isfile(os.path.join(game_root, entry)):
+                root_files.add(el)
+    except OSError:
+        pass
+
+    # Helper to test if a relative path exists inside game_root (case-insensitive)
+    def _rel_dir_exists_in_root(rel_path):
+        cur = game_root
+        for part in [p for p in rel_path.replace('\\', '/').split('/') if p and p != '.']:
+            if not os.path.isdir(cur):
+                return False
+            matched = None
+            try:
+                for entry in os.listdir(cur):
+                    if entry.lower() == part.lower() and os.path.isdir(os.path.join(cur, entry)):
+                        matched = os.path.join(cur, entry)
+                        break
+            except OSError:
+                return False
+            if matched is None:
+                return False
+            cur = matched
+        return True
+
+    # 1) Already has a cd into dosname or a subpath under dosname (e.g. .\Wolf3D\wolf3d)
+    #    OR has a relative cd target that already resolves from game_root.
+    # 2) Launches a batch/exe (e.g. call run -> run.bat) that already sits in game_root.
+    skip_prefixes = (
+        'imgset', 'call imgtry', 'imgmount', 'mount ', 'subst ', 'ver ',
+        'set ', 'path', 'cls', '@jchoice', 'jchoice', 'pause', 'rem ',
+        'echo', 'mt32-pi', 'd:', 'c:', 'a:',
+    )
     for line in lines:
-        stripped = line.lstrip('@ \t').rstrip('\r\n')
-        if stripped.lower().startswith('cd '):
-            target = stripped[3:].strip().strip('"').strip("'")
-            # strip trailing \ or /
-            target = target.rstrip('\\/')
-            if target.lower() == dosname.lower() or target.lower() == '.\\' + dosname.lower():
+        stripped = line.lstrip('@ \t').rstrip('\r\n').strip()
+        if not stripped:
+            continue
+        low = stripped.lower()
+        if low.startswith('cd ') or low.startswith('cd\\') or low.startswith('cd/'):
+            target = stripped[2:].strip().strip('"').strip("'")
+            norm = target.replace('\\', '/').lstrip('./').rstrip('/')
+            norm_l = norm.lower()
+            if norm_l == dos_l or norm_l.startswith(dos_l + '/'):
                 return
+            if norm and not target.startswith(('\\', '/')) and _rel_dir_exists_in_root(norm):
+                return
+            continue
+        if any(low == p.strip() or low.startswith(p) for p in skip_prefixes):
+            continue
+        # Check whether the first invoked batch/executable already exists in game_root.
+        cmd_body = stripped[5:].strip() if low.startswith('call ') else stripped
+        token = cmd_body.split()[0].strip('"').strip("'") if cmd_body else ''
+        if token:
+            tok_norm = token.replace('\\', '/')
+            if tok_norm.startswith('./'):
+                tok_norm = tok_norm[2:]
+            tok_l = tok_norm.lower()
+            if '/' not in tok_l:
+                candidates = (
+                    (tok_l,)
+                    if '.' in tok_l
+                    else (tok_l + '.bat', tok_l + '.exe', tok_l + '.com')
+                )
+                if any(c in root_files for c in candidates):
+                    return
+            else:
+                parent_rel = os.path.dirname(tok_norm)
+                if parent_rel and _rel_dir_exists_in_root(parent_rel):
+                    return
+        break
+
     # Insert after leading media / imgset lines so mounts stay at pack paths,
     # then enter the game payload for relative EXEs and nested cds.
     insert_at = 0
@@ -74,6 +153,7 @@ def ensure_cwd_is_game_payload(gGator):
             or s.startswith('call imgtry')
             or s.startswith('imgmount')
             or s.startswith('mount ')
+            or s.startswith('subst ')
             or s.startswith('@jchoice')
             or s.startswith('jchoice')
             or s.strip() == ''
@@ -100,7 +180,11 @@ def batsAndMounts(gGator):
     for line in lines:
         line = line.lstrip('@ ').rstrip(' \n\r')
         if line.lower() != 'c:' and not line.lower().startswith('path=') and not line.lower().startswith('path ='):
-            if line.startswith("imgmount"):
+            if line.lower().startswith("imgmount"):
+                # DOSBox unmount (`imgmount -u d`) has no native DOS equivalent; skip
+                # so it never emits a dummy or duplicate imgset/imgtry line.
+                if re.match(r'^imgmount\s+-u\b', line, re.IGNORECASE):
+                    continue
                 launchBat.write(convertImgMount(line, gGator))
             elif line.startswith("mount") and not line.lower().startswith('mountain'):
                 launchBat.write(convertMount(line, gGator))
@@ -497,10 +581,15 @@ def convertCD(localPath, gGator, letter='d'):
             for flacFile in flacFiles:
                 os.remove(os.path.join(imgmountDir, flacFile))
         # Modify and return command line. Optional mount_other_game_cd override
-        # redirects the mount path to another title's disc (Top300 prior-game pattern).
+        # redirects the mount path to another title's disc ONLY when this game
+        # did not stage its own disc into /cd/<game>/ (prevents breaking
+        # standalone packs where the game ships its own CD, e.g. KQ5, or where
+        # the referenced sibling title is not included in the pack).
+        own_base = ntpath.basename(localPath)
+        own_staged = bool(own_base) and os.path.isfile(os.path.join(gameCDDir, own_base))
         script_dir = getattr(gGator, 'scriptDir', os.path.dirname(os.path.abspath(__file__)))
         other = misteroverrides.mount_other_game_cd(script_dir, gGator.game, logger=gGator.logger)
-        if other:
+        if other and not own_staged:
             # payload = "otherDosname/filename.ext"
             gGator.logger.log(
                 '      override mount_other_game_cd -> /cd/%s' % other)
@@ -509,9 +598,9 @@ def convertCD(localPath, gGator, letter='d'):
                 return 'imgset ide10 "/cd/' + rel + '"\n'
             return 'imgset ide11 "/cd/' + rel + '"\n'
         if letter == 'd':
-            return 'imgset ide10 "/cd/' + gGator.game + '/' + ntpath.basename(localPath) + '"\n'
+            return 'imgset ide10 "/cd/' + gGator.game + '/' + own_base + '"\n'
         else:
-            return 'imgset ide11 "/cd/' + gGator.game + '/' + ntpath.basename(localPath) + '"\n'
+            return 'imgset ide11 "/cd/' + gGator.game + '/' + own_base + '"\n'
 
 
 # Convert floppy file

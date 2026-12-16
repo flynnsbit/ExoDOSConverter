@@ -36,8 +36,8 @@ heromm2d,run_bat_handling,
 longbow,run_bat_handling,
 
 # --- mount_other_game_cd (F4 v4 prior-title disc pattern) ---
-# Discworld 2 launches mount Discworld 1 media in Top300 hand-fixes.
+# Discworld 2 launches mount Discworld 1 media in Top300 hand-fixes (only used
+# when dw2 does not stage its own disc image).
 dw2,mount_other_game_cd,dw1/discwor.iso
-# King's Quest V often cds into KQ1 install tree on Top300 (path rewrite).
-# Filename kept as converter would emit; folder redirected.
-KQ5,mount_other_game_cd,KQ1/king'sq.cue
+# Note: King's Quest V (KQ5) in eXoDOS v6 ships its own CD image (king'sq.cue/.bin)
+# under KQ5 and KQ1 has no CD, so do not redirect KQ5 to KQ1.
