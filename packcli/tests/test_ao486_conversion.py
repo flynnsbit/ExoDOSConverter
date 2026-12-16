@@ -411,3 +411,113 @@ def test_copy_dot_backslash_and_drive_switch_c_paths_and_subst_letter(tmp_path: 
 
     lol_bat = (game_dir / "LOLCD.BAT").read_text(encoding="latin-1")
     assert "if exist TestGame\\NUL cd TestGame" in lol_bat
+
+
+def test_kq5_qfg1_mixer_dos4gvm_miles_ini_and_fat32_fsinfo(tmp_path: Path):
+    """Covers fixes from the 100-game visual verification audit:
+    - `echo audio = C:\\KQ5>>resource.cfg` (> boundary)
+    - `directory = \\QG1NEW` -> `directory = .`
+    - `mixer cdaudio 60` -> `REM mixer cdaudio 60`
+    - `copy INSTALL.CFG C:\\TIE.CD\\` -> trailing backslash stripped
+    - `set DOS4GVM=...` commented out (breaks on MS-DOS 7.1 FAT32)
+    - Miles AIL 3.x DIG.INI / MDI.INI `-1` autodetect -> explicit SB16 IRQ 7 / DMA 1 / DMA16 5
+    - DosforgeVhdBuilder._fixFat32FsInfo recomputes valid free cluster count
+    """
+    import struct
+
+    out_dir = tmp_path / "out"
+    game_dir = out_dir / "KQ5.pc"
+    (game_dir / "DRIVERS").mkdir(parents=True)
+    (game_dir / "dosbox.bat").write_text("mixer cdaudio 60\ncall run\n", encoding="ascii")
+    (game_dir / "run.bat").write_text(
+        "@echo off\r\n"
+        "echo audio = C:\\KQ5>>resource.cfg\r\n"
+        "echo directory = \\KQ5>>resource.cfg\r\n"
+        "copy INSTALL.CFG C:\\TIE.CD\\\r\n"
+        "set DOS4GVM=deleteswap minmem#3072 virtualsize#8192\r\n",
+        encoding="latin-1",
+    )
+    (game_dir / "RESOURCE.CFG").write_text("directory = \\KQ5\r\n", encoding="latin-1")
+    (game_dir / "DRIVERS" / "DIG.INI").write_text(
+        ";Miles Design Audio Interface Library V3.03\r\n"
+        "DEVICE      Creative Labs Sound Blaster 16\r\n"
+        "DRIVER      SB16.DIG\r\n"
+        "IO_ADDR     220h\r\n"
+        "IRQ         -1\r\n"
+        "DMA_8_BIT   -1\r\n"
+        "DMA_16_BIT  -1\r\n",
+        encoding="latin-1",
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    g = _DummyGameGenerator("KQ5", out_dir, game_dir, root)
+    mister.batsAndMounts(g)
+
+    start_bat = (game_dir / "1_Start.bat").read_text(encoding="latin-1")
+    assert "REM mixer cdaudio 60" in start_bat
+
+    run_bat = (game_dir / "run.bat").read_text(encoding="latin-1")
+    assert "echo audio = .>>resource.cfg" in run_bat
+    assert "echo directory = .>>resource.cfg" in run_bat
+    assert "copy INSTALL.CFG C:\\TIE.CD\n" in run_bat
+    assert "REM set DOS4GVM=" in run_bat
+
+    res_cfg = (game_dir / "RESOURCE.CFG").read_text(encoding="latin-1")
+    assert "directory = ." in res_cfg
+
+    dig_ini = (game_dir / "DRIVERS" / "DIG.INI").read_text(encoding="latin-1")
+    assert "IRQ         7" in dig_ini
+    assert "DMA_8_BIT   1" in dig_ini
+    assert "DMA_16_BIT  5" in dig_ini
+
+    # Verify FAT32 FSInfo recomputation on a synthetic minimal FAT32 VHD image
+    vhd = tmp_path / "mini.vhd"
+    part_lba = 2
+    rsvd = 8
+    fat_sz = 1
+    tot_sec = 40
+    spc = 1
+    buf = bytearray((part_lba + tot_sec) * 512)
+    # MBR partition 0: type 0x0C (FAT32 LBA) at LBA 2
+    buf[510:512] = b"\x55\xaa"
+    buf[446 + 4] = 0x0C
+    struct.pack_into("<I", buf, 446 + 8, part_lba)
+    # BPB at LBA 2
+    p = part_lba * 512
+    struct.pack_into("<H", buf, p + 11, 512)
+    buf[p + 13] = spc
+    struct.pack_into("<H", buf, p + 14, rsvd)
+    buf[p + 16] = 2  # 2 FATs
+    struct.pack_into("<I", buf, p + 32, tot_sec)
+    struct.pack_into("<I", buf, p + 36, fat_sz)
+    struct.pack_into("<H", buf, p + 48, 1)  # fsinfo sec 1
+    struct.pack_into("<H", buf, p + 50, 6)  # backup boot sec 6 -> backup fsinfo sec 7
+    buf[p + 82:p + 87] = b"FAT32"
+    # FSInfo at sec 1 and sec 7 initialized to 0xFFFFFFFF (invalidated by mtools)
+    for sec in (1, 7):
+        off = p + sec * 512
+        struct.pack_into("<I", buf, off + 0, 0x41615252)
+        struct.pack_into("<I", buf, off + 484, 0x61417272)
+        struct.pack_into("<I", buf, off + 488, 0xFFFFFFFF)
+        struct.pack_into("<I", buf, off + 492, 0xFFFFFFFF)
+        struct.pack_into("<I", buf, off + 508, 0xAA550000)
+    # FAT1 at sec 8: clusters 0,1 reserved; cluster 2 used; clusters 3..31 free (29 free clusters!)
+    fat_off = p + rsvd * 512
+    struct.pack_into("<III", buf, fat_off, 0x0FFFFFF8, 0x0FFFFFFF, 0x0FFFFFFF)
+    vhd.write_bytes(buf)
+
+    class _DummyLog:
+        WARNING = "WARNING"
+        def log(self, *a, **kw): pass
+
+    builder = dosforgevhd.DosforgeVhdBuilder.__new__(dosforgevhd.DosforgeVhdBuilder)
+    builder.logger = _DummyLog()
+    builder._fixFat32FsInfo(str(vhd))
+
+    out_bytes = vhd.read_bytes()
+    for sec in (1, 7):
+        off = p + sec * 512
+        free_cnt = struct.unpack_from("<I", out_bytes, off + 488)[0]
+        nxt_free = struct.unpack_from("<I", out_bytes, off + 492)[0]
+        assert free_cnt == 29
+        assert nxt_free == 3

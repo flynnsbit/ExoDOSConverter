@@ -202,6 +202,9 @@ def batsAndMounts(gGator):
             elif line.lower() == 'slowread' or line.lower().startswith('slowread '):
                 # DOSBox-only disk speed limiter utility; not present in native DOS.
                 launchBat.write('REM ' + line + '\n')
+            elif line.lower().startswith('mixer '):
+                # DOSBox-only audio mixer command (e.g. `mixer cdaudio 30`); not present in native DOS.
+                launchBat.write('REM ' + line + '\n')
             elif line.lower().startswith('config '):
                 launchBat.write(convertSoundConfig(line) + '\n')
             elif line.lower() == 'call run' or line.lower() == 'call run.bat':
@@ -327,10 +330,16 @@ def rewriteHardcodedGameRootPaths(gGator):
         re.IGNORECASE,
     )
     pat_bare = re.compile(
-        r'(?<![A-Za-z0-9_])C:\\(?:' + '|'.join(re.escape(c) for c in ordered) + r')(?=$|[\s;,)"\'])',
+        r'(?<![A-Za-z0-9_])C:\\(?:' + '|'.join(re.escape(c) for c in ordered) + r')(?=$|[\s;,)"\'>])',
+        re.IGNORECASE,
+    )
+    pat_root_dir = re.compile(
+        r'(\bdirectory\s*=\s*)\\(?:' + '|'.join(re.escape(c) for c in ordered) + r')(?=$|[\s;,)"\'>])',
         re.IGNORECASE,
     )
     copy_dot_slash_re = re.compile(r'^(\s*(?:@\s*)?copy\s+.+\s+)\.\\(\s*)$', re.IGNORECASE)
+    copy_dir_slash_re = re.compile(r'^(\s*(?:@\s*)?copy\s+.+\s+[A-Za-z0-9_:\\.\-]+)\\(\s*)$', re.IGNORECASE)
+    dos4gvm_re = re.compile(r'^(\s*(?:@\s*)?)(set\s+dos4gvm\s*=\s*\S+.*)$', re.IGNORECASE)
     cd_line_re = re.compile(r'^(\s*(?:@\s*)?cd\s+)([A-Za-z0-9_.\-]+)(\s*)$', re.IGNORECASE)
     abs_cd_re = re.compile(
         r'^(\s*(?:@\s*)?cd\s+)\\(' + '|'.join(re.escape(c) for c in ordered) + r')\\(.+)$',
@@ -389,10 +398,21 @@ def rewriteHardcodedGameRootPaths(gGator):
                         else:
                             new_core = pat_slash.sub('.\\\\', new_core)
                             new_core = pat_bare.sub('.', new_core)
+                    if 'directory' in new_core.lower():
+                        new_core = pat_root_dir.sub(r'\1.', new_core)
 
                     m_cp = copy_dot_slash_re.match(new_core)
                     if m_cp:
                         new_core = m_cp.group(1) + '.' + m_cp.group(2)
+                    else:
+                        m_cpdir = copy_dir_slash_re.match(new_core)
+                        if m_cpdir and not m_cpdir.group(1).rstrip().endswith(':'):
+                            new_core = m_cpdir.group(1) + m_cpdir.group(2)
+
+                    # Disable DOS/4GW virtual memory swapfile (breaks on MS-DOS 7.1 FAT32 with >=16MB RAM)
+                    m_vm = dos4gvm_re.match(new_core)
+                    if m_vm:
+                        new_core = m_vm.group(1) + 'REM ' + m_vm.group(2)
 
                     # Rewrite absolute DOSBox root `CD \<subdir>\<rest>` (e.g. Gob3 `CD \COKTEL\GOB3`)
                     # when the batch file already resides inside `<subdir>`.
@@ -420,10 +440,17 @@ def rewriteHardcodedGameRootPaths(gGator):
                     out_lines.append(new_core + eol)
                 new_text = ''.join(out_lines)
             else:
-                if 'c:\\' not in text.lower():
-                    continue
-                new_text = pat_slash.sub('.\\\\', text)
-                new_text = pat_bare.sub('.', new_text)
+                new_text = text
+                if 'c:\\' in new_text.lower():
+                    new_text = pat_slash.sub('.\\\\', new_text)
+                    new_text = pat_bare.sub('.', new_text)
+                if 'directory' in new_text.lower():
+                    new_text = pat_root_dir.sub(r'\1.', new_text)
+                # Miles AIL 3.x DIG.INI / MDI.INI: replace -1 autodetect with explicit SB16 IRQ 7 / DMA 1 / DMA16 5
+                if low in ('dig.ini', 'mdi.ini') and 'miles design audio' in new_text.lower() and '220h' in new_text.lower():
+                    new_text = re.sub(r'(?im)^(IRQ\s+)-1\b', r'\g<1>7', new_text)
+                    new_text = re.sub(r'(?im)^(DMA_8_BIT\s+)-1\b', r'\g<1>1', new_text)
+                    new_text = re.sub(r'(?im)^(DMA_16_BIT\s+)-1\b', r'\g<1>5', new_text)
                 changed = new_text != text
 
             if changed:

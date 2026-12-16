@@ -32,6 +32,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 
@@ -735,6 +736,82 @@ class DosforgeVhdBuilder:
 
         if not os.path.isfile(vhdPath):
             raise RuntimeError('dosforge reported success but VHD is missing: %s' % vhdPath)
+
+        if str(fatFormat).lower() == 'fat32':
+            self._fixFat32FsInfo(vhdPath)
+
+    def _fixFat32FsInfo(self, vhdPath):
+        """Recompute valid FAT32 FSInfo free-cluster count after mtools population.
+
+        mtools (mcopy/mdel) leaves FSI_Free_Count = 0xFFFFFFFF (unknown), which forces
+        MS-DOS 7.1 to scan all 10,000+ FAT32 sectors on the first INT 21h AH=36h
+        (GetDiskFreeSpace) or DIR call (~45s freeze on ao486 / QEMU).
+        """
+        try:
+            with open(vhdPath, 'r+b') as fh:
+                mbr = fh.read(512)
+                if len(mbr) < 512 or mbr[510:512] != b'\x55\xaa':
+                    return
+                part_lba = 0
+                for idx in range(4):
+                    ent = mbr[446 + idx * 16:462 + idx * 16]
+                    ptype = ent[4]
+                    if ptype in (0x0B, 0x0C):
+                        part_lba = struct.unpack_from('<I', ent, 8)[0]
+                        break
+                if part_lba == 0:
+                    return
+                part_off = part_lba * 512
+                fh.seek(part_off)
+                bpb = fh.read(512)
+                if len(bpb) < 512 or bpb[82:87] != b'FAT32':
+                    return
+                bps = struct.unpack_from('<H', bpb, 11)[0]
+                spc = bpb[13]
+                rsvd = struct.unpack_from('<H', bpb, 14)[0]
+                num_fats = bpb[16]
+                tot_sec = struct.unpack_from('<I', bpb, 32)[0]
+                fat_sz = struct.unpack_from('<I', bpb, 36)[0]
+                fsinfo_sec = struct.unpack_from('<H', bpb, 48)[0]
+                bk_boot = struct.unpack_from('<H', bpb, 50)[0]
+                if bps != 512 or spc == 0 or fat_sz == 0:
+                    return
+                count_clusters = (tot_sec - (rsvd + num_fats * fat_sz)) // spc
+                fh.seek(part_off + rsvd * bps)
+                fat_bytes = fh.read(fat_sz * bps)
+                total_entries = min(count_clusters + 2, len(fat_bytes) // 4)
+                words = memoryview(fat_bytes).cast('I')
+                free_cnt = 0
+                nxt_free = 0xFFFFFFFF
+                for clus in range(2, total_entries):
+                    if (words[clus] & 0x0FFFFFFF) == 0:
+                        free_cnt += 1
+                        if nxt_free == 0xFFFFFFFF:
+                            nxt_free = clus
+                for sec in (fsinfo_sec, bk_boot + fsinfo_sec if bk_boot else 0):
+                    if sec == 0:
+                        continue
+                    off = part_off + sec * bps
+                    fh.seek(off)
+                    fsi = bytearray(fh.read(512))
+                    if (
+                        len(fsi) == 512
+                        and struct.unpack_from('<I', fsi, 0)[0] == 0x41615252
+                        and struct.unpack_from('<I', fsi, 484)[0] == 0x61417272
+                    ):
+                        struct.pack_into('<I', fsi, 488, free_cnt)
+                        struct.pack_into('<I', fsi, 492, nxt_free)
+                        fh.seek(off)
+                        fh.write(fsi)
+                self.logger.log(
+                    '  Updated FAT32 FSInfo: %d free clusters (%.1f MiB)'
+                    % (free_cnt, free_cnt * spc * bps / (1024.0 * 1024.0))
+                )
+        except Exception as exc:
+            self.logger.log(
+                '  <WARNING> FAT32 FSInfo update skipped: %s' % exc,
+                self.logger.WARNING,
+            )
 
     def _stripFreedosBootOverrides(self, dosforgeBin, vhdPath):
         """Remove FreeDOS FDCONFIG/FDAUTO so Top300 CONFIG/AUTOEXEC control boot."""
