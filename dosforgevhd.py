@@ -679,6 +679,10 @@ class DosforgeVhdBuilder:
         if profile not in ('minimal', 'full'):
             profile = 'full'
 
+        # Apply pattern-verified real-hardware binary compatibility patches
+        # (e.g. FIFA 94 Phar Lap CPUID/SMC fix, TIM 1 SX.OVL IRQ12 PS/2 mouse fix)
+        self._applyRealHardwareGamePatches(payloadDir)
+
         cmd = [
             dosforgeBin,
             'create',
@@ -742,6 +746,89 @@ class DosforgeVhdBuilder:
 
         # Stage root-level 8.3 pointer files (e.g. TIE Fighter Collector's CD `C:\TIE.CD`)
         self._stageRootPointerFiles(vhdPath, payloadDir, fatFormat)
+
+    def _applyRealHardwareGamePatches(self, payloadDir):
+        """Apply strict pattern-verified binary fixes for known real-hardware
+        MiSTer AO486 / z486 / PS/2 mouse bugs, always preserving an `.ORG` backup.
+        """
+        games_dir = os.path.join(payloadDir, 'GAMES')
+        if not os.path.isdir(games_dir):
+            return
+
+        # 1) FIFA International Soccer (1994) — Phar Lap TNT SMC/CPUID loader fix
+        #    (TeleTubby666/FIFA-Fixer Site A + Site B: fixes CS:EIP 000Fh:000AC0E7h
+        #    memory protection fault on AO486, z486, Cyrix, and AMD K6).
+        fifa_site_b = bytes.fromhex('0fa280e40f80fc047410')
+        # 2) The Incredible Machine (1993) — Dynamix SX.OVL IRQ probe cleanup bug
+        #    (MOV CS:[0074h],0021h placed after IRQ 7 & 5 restores, writing master PIC
+        #    mask 0xB0 into slave PIC 0xA1 and masking PS/2 mouse IRQ 12).
+        tim1_old = bytes.fromhex(
+            'b007bbb1072e8a26bc070ee857fb'
+            'b005bbad072e8a26bb070ee849fb'
+            '2ec70674002100'
+        )
+        tim1_new = bytes.fromhex(
+            '2ec70674002100'
+            'b007bbb1072e8a26bc070ee850fb'
+            'b005bbad072e8a26bb070ee842fb'
+        )
+
+        for root, _, files in os.walk(games_dir):
+            for fn in files:
+                low = fn.lower()
+                if low == 'fifa.exe':
+                    fpath = os.path.join(root, fn)
+                    try:
+                        data = open(fpath, 'rb').read()
+                        pos_b = data.find(fifa_site_b)
+                        if pos_b >= 0:
+                            # Site B '74' is at pos_b + 8; Site A is always +0x99 ahead
+                            jz_off = pos_b + 8
+                            pos_a = jz_off + 0x99
+                            if (
+                                pos_a + 11 <= len(data)
+                                and data[pos_a:pos_a + 2] == b'\x89\x0d'
+                                and data[pos_a + 6:pos_a + 11] == b'\x05\xa5\xa5\xa5\xa5'
+                            ):
+                                bak = os.path.join(root, 'FIFA.ORG')
+                                if not os.path.exists(bak):
+                                    shutil.copy2(fpath, bak)
+                                patched = bytearray(data)
+                                patched[jz_off] = 0xEB
+                                patched[pos_a:pos_a + 6] = b'\x90' * 6
+                                with open(fpath, 'wb') as out_fh:
+                                    out_fh.write(patched)
+                                self.logger.log(
+                                    '  Applied AO486/K6 7-byte loader patch to %s (backup: FIFA.ORG)'
+                                    % os.path.relpath(fpath, payloadDir)
+                                )
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> FIFA.EXE patch skipped (%s): %s' % (fpath, exc),
+                            self.logger.WARNING,
+                        )
+                elif low == 'sx.ovl':
+                    fpath = os.path.join(root, fn)
+                    try:
+                        data = open(fpath, 'rb').read()
+                        pos = data.find(tim1_old)
+                        if pos >= 0 and data.count(tim1_old) == 1:
+                            bak = os.path.join(root, 'SX.ORG')
+                            if not os.path.exists(bak):
+                                shutil.copy2(fpath, bak)
+                            patched = bytearray(data)
+                            patched[pos:pos + len(tim1_old)] = tim1_new
+                            with open(fpath, 'wb') as out_fh:
+                                out_fh.write(patched)
+                            self.logger.log(
+                                '  Applied Dynamix SX.OVL IRQ12 PS/2 mouse fix to %s (backup: SX.ORG)'
+                                % os.path.relpath(fpath, payloadDir)
+                            )
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> SX.OVL patch skipped (%s): %s' % (fpath, exc),
+                            self.logger.WARNING,
+                        )
 
     def _stageRootPointerFiles(self, vhdPath, payloadDir, fatFormat):
         """Stage root-level 8.3 path pointer files (like LucasArts `C:\\TIE.CD`)
