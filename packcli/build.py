@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import os
 import shutil
 import sys
@@ -16,6 +19,9 @@ from packcli.recipe import PackRecipe, load_recipe
 
 def _supports_byte_range_locks(directory: Path) -> bool:
     """Return True if POSIX fcntl byte-range locks (required by qemu-img) work here."""
+    if fcntl is None:
+        # Windows uses native Win32 locking; avoid UNC network shares (\\server\share)
+        return not str(directory).startswith("\\\\")
     probe = directory / f".lock-probe-{os.getpid()}"
     try:
         with open(probe, "wb") as fh:
