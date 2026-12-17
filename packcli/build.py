@@ -61,9 +61,9 @@ def _choose_work_parent(out_root: str) -> tuple[str, bool]:
             pass
 
     if sys.platform == "darwin":
-        ssd_work = os.path.expanduser("~/Library/Caches/MisterDOSPack/work")
+        ssd_work = os.path.expanduser("~/Library/Caches/eXoDOS Toolkit/work")
     else:
-        ssd_work = os.path.join(tempfile.gettempdir(), "mister-dos-pack-work")
+        ssd_work = os.path.join(tempfile.gettempdir(), "exodos-toolkit-work")
     os.makedirs(ssd_work, exist_ok=True)
     return ssd_work, True
 

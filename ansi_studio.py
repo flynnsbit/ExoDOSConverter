@@ -69,10 +69,17 @@ def _game_slug(title: str, dosname: str = "") -> str:
 
 
 def default_ai_cache_dir() -> str:
-    env_dir = os.environ.get("MISTER_AI_ANSI_CACHE", "").strip()
+    env_dir = (
+        os.environ.get("EXODOS_AI_ANSI_CACHE", "").strip()
+        or os.environ.get("MISTER_AI_ANSI_CACHE", "").strip()
+    )
     if env_dir:
         return env_dir
-    return os.path.expanduser("~/Library/Application Support/MisterDOSPack/ai_ansi_cache")
+    primary = os.path.expanduser("~/Library/Application Support/eXoDOS Toolkit/ai_ansi_cache")
+    legacy = os.path.expanduser("~/Library/Application Support/MisterDOSPack/ai_ansi_cache")
+    if not os.path.exists(primary) and os.path.exists(legacy):
+        return legacy
+    return primary
 
 
 # =============================================================================

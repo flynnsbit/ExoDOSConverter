@@ -28,14 +28,16 @@ def _which(name: str) -> str | None:
         return found
     if sys.platform != "darwin":
         return None
-    runtime = Path.home() / ".mister-dos-pack"
+    home = Path.home()
     prefixes = (
-        runtime / "prefix" / "bin",
-        runtime / "bin",
+        home / ".exodos-toolkit" / "prefix" / "bin",
+        home / ".exodos-toolkit" / "bin",
+        home / ".mister-dos-pack" / "prefix" / "bin",
+        home / ".mister-dos-pack" / "bin",
         Path("/opt/homebrew/bin"),
         Path("/usr/local/bin"),
         Path("/opt/local/bin"),
-        Path.home() / ".local" / "bin",
+        home / ".local" / "bin",
     )
     for directory in prefixes:
         candidate = directory / name
