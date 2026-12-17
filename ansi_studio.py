@@ -25,6 +25,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import textwrap
 import time
 import urllib.error
@@ -2537,8 +2538,11 @@ def _build_image_to_ansi_prompt(
 def find_antigravity_cli() -> str | None:
     """Locate the installed Google Antigravity CLI (`agy`) binary."""
     home = os.path.expanduser("~")
+    local_app_data = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
     candidates = [
         shutil.which("agy"),
+        os.path.join(local_app_data, "agy", "bin", "agy.exe"),
+        os.path.join(home, ".local", "bin", "agy.exe"),
         os.path.join(home, ".local", "bin", "agy"),
         "/opt/homebrew/bin/agy",
         "/usr/local/bin/agy",
@@ -2604,8 +2608,13 @@ def _call_antigravity_cli_image(
     """Use the user's signed-in Antigravity CLI (`agy -p`) + Nano Banana subscription to generate the DOS VGA illustration."""
     agy_bin = find_antigravity_cli()
     if not agy_bin:
+        install_cmd = (
+            "irm https://antigravity.google/cli/install.ps1 | iex"
+            if sys.platform == "win32"
+            else "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+        )
         raise RuntimeError(
-            "Antigravity CLI (agy) is not installed. Run in Terminal: curl -fsSL https://antigravity.google/cli/install.sh | bash"
+            f"Antigravity CLI (agy) is not installed. Run in Terminal: {install_cmd}"
         )
 
     art_brief = _build_image_to_ansi_prompt(
@@ -2647,17 +2656,26 @@ def _call_antigravity_cli_image(
     before_imgs = {} if concurrent_safe else _scan_agy_brain_images(brain_dir, min_mtime=t_start - 10.0)
 
     env = os.environ.copy()
+    agy_dir = os.path.dirname(agy_bin)
     local_bin = os.path.expanduser("~/.local/bin")
-    if local_bin not in env.get("PATH", ""):
-        env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+    path_entries = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    for extra in (agy_dir, local_bin):
+        if extra and os.path.isdir(extra) and extra not in path_entries:
+            path_entries.insert(0, extra)
+    env["PATH"] = os.pathsep.join(path_entries)
 
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
 
     detected_path: str | None = None
     detected_at: float | None = None
@@ -2723,10 +2741,10 @@ def _call_antigravity_cli_image(
     if "Authentication required" in combined or "Please sign in" in combined:
         raise RuntimeError("Antigravity CLI needs sign-in once. Run 'agy login' in Terminal, then retry.")
 
-    # 1) Prefer any explicit existing image path echoed by agy stdout or stderr
-    for m in re.finditer(r"(/[^\s\"'<>|`()\[\]]+\.(?:jpg|jpeg|png))", combined, flags=re.IGNORECASE):
+    # 1) Prefer any explicit existing image path echoed by agy stdout or stderr (Windows + POSIX)
+    for m in re.finditer(r"((?:[A-Za-z]:[\\/]|/)[^\s\"'<>|`()\[\]]+\.(?:jpg|jpeg|png))", combined, flags=re.IGNORECASE):
         cand = m.group(1).rstrip(".,);:")
-        if os.path.isfile(cand) and cand != box_art_path:
+        if os.path.isfile(cand) and os.path.normcase(os.path.abspath(cand)) != (os.path.normcase(os.path.abspath(box_art_path)) if box_art_path else ""):
             detected_path = cand
 
     # 2) Final re-scan of agy brain dir in single-worker mode in case file landed right as process exited
