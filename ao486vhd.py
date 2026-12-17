@@ -340,9 +340,9 @@ class Ao486VhdBuilder:
             self.conversionConf.get('misterFullscreenAnsi', 'false') or 'false'
         ).strip().lower() in ('1', 'true', 'yes', 'on')
         try:
-            overlayDelayVal = max(0.5, float(str(self.conversionConf.get('misterOverlayDelay', '1.5') or '1.5').strip()))
+            overlayDelayVal = max(0.5, float(str(self.conversionConf.get('misterOverlayDelay', '2') or '2').strip()))
         except ValueError:
-            overlayDelayVal = 1.5
+            overlayDelayVal = 2.0
         overlayDelayStr = '%g' % overlayDelayVal
 
         for line in originalLines:
