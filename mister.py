@@ -299,7 +299,10 @@ def _findAllRunBats(gGator, max_depth=2):
 
 
 def rewriteHardcodedGameRootPaths(gGator):
-    """Rewrite DOSBox-assumed hardcoded C:\\<game_dir> paths in .bat/.cfg/.ini to relative `.`."""
+    """Rewrite DOSBox-assumed hardcoded C:\\<game_dir> paths in .bat/.cfg/.ini to relative `.`,
+    sanitize DOSBox-only directives (LOADFIX, VER set, ASPECT, unguarded SUBST), and
+    normalize Build Engine 1024x768 VESA LFB configs for real 486/AO486 hardware.
+    """
     game_out = gGator.getLocalGameOutputDir()
     if not os.path.isdir(game_out):
         return
@@ -325,14 +328,44 @@ def rewriteHardcodedGameRootPaths(gGator):
 
     # Longest names first so e.g. QG4CDe matches before QG4CD
     ordered = sorted(candidates, key=len, reverse=True)
-    pat_slash = re.compile(
-        r'(?<![A-Za-z0-9_])C:\\(?:' + '|'.join(re.escape(c) for c in ordered) + r')\\',
-        re.IGNORECASE,
-    )
-    pat_bare = re.compile(
-        r'(?<![A-Za-z0-9_])C:\\(?:' + '|'.join(re.escape(c) for c in ordered) + r')(?=$|[\s;,)"\'>])',
-        re.IGNORECASE,
-    )
+
+    def _compile_dir_pats(dir_path):
+        """Split candidate names into child subdirs of dir_path (keep) vs flattened/self (strip)."""
+        try:
+            subdirs = {
+                e.lower() for e in os.listdir(dir_path)
+                if os.path.isdir(os.path.join(dir_path, e))
+            }
+        except OSError:
+            subdirs = set()
+        keep = [c for c in ordered if c.lower() in subdirs]
+        strip = [c for c in ordered if c.lower() not in subdirs]
+        p_keep_slash = re.compile(
+            r'(?<![A-Za-z0-9_])C:\\(' + '|'.join(re.escape(c) for c in keep) + r')\\',
+            re.IGNORECASE,
+        ) if keep else None
+        p_keep_bare = re.compile(
+            r'(?<![A-Za-z0-9_])C:\\(' + '|'.join(re.escape(c) for c in keep) + r')(?=$|[\s;,)"\'>])',
+            re.IGNORECASE,
+        ) if keep else None
+        p_strip_slash = re.compile(
+            r'(?<![A-Za-z0-9_])C:\\(?:' + '|'.join(re.escape(c) for c in strip) + r')\\',
+            re.IGNORECASE,
+        ) if strip else None
+        p_strip_bare = re.compile(
+            r'(?<![A-Za-z0-9_])C:\\(?:' + '|'.join(re.escape(c) for c in strip) + r')(?=$|[\s;,)"\'>])',
+            re.IGNORECASE,
+        ) if strip else None
+        p_abs_cd_keep = re.compile(
+            r'^(\s*(?:@\s*)?cd\s+)\\(' + '|'.join(re.escape(c) for c in keep) + r')(?:\\(.*?))?(\s*)$',
+            re.IGNORECASE,
+        ) if keep else None
+        p_abs_cd_strip = re.compile(
+            r'^(\s*(?:@\s*)?cd\s+)\\(' + '|'.join(re.escape(c) for c in strip) + r')(?:\\(.*?))?(\s*)$',
+            re.IGNORECASE,
+        ) if strip else None
+        return subdirs, p_keep_slash, p_keep_bare, p_strip_slash, p_strip_bare, p_abs_cd_keep, p_abs_cd_strip
+
     pat_root_dir = re.compile(
         r'(\bdirectory\s*=\s*)\\(?:' + '|'.join(re.escape(c) for c in ordered) + r')(?=$|[\s;,)"\'>])',
         re.IGNORECASE,
@@ -340,19 +373,23 @@ def rewriteHardcodedGameRootPaths(gGator):
     copy_dot_slash_re = re.compile(r'^(\s*(?:@\s*)?copy\s+.+\s+)\.\\(\s*)$', re.IGNORECASE)
     copy_dir_slash_re = re.compile(r'^(\s*(?:@\s*)?copy\s+.+\s+[A-Za-z0-9_:\\.\-]+)\\(\s*)$', re.IGNORECASE)
     dos4gvm_re = re.compile(r'^(\s*(?:@\s*)?)(set\s+dos4gvm\s*=\s*\S+.*)$', re.IGNORECASE)
-    cd_line_re = re.compile(r'^(\s*(?:@\s*)?cd\s+)([A-Za-z0-9_.\-]+)(\s*)$', re.IGNORECASE)
-    abs_cd_re = re.compile(
-        r'^(\s*(?:@\s*)?cd\s+)\\(' + '|'.join(re.escape(c) for c in ordered) + r')\\(.+)$',
-        re.IGNORECASE,
-    )
+    cd_line_re = re.compile(r'^(\s*(?:@\s*)?cd\s+)([A-Za-z0-9_.\-\\]+)(\s*)$', re.IGNORECASE)
+    loadfix_re = re.compile(r'^(\s*(?:@\s*)?)loadfix(?:\s+-\d+)?(?:\s+(.*))?$', re.IGNORECASE)
+    dosbox_only_re = re.compile(r'^(\s*(?:@\s*)?)((?:ver\s+set|aspect)\b.*)$', re.IGNORECASE)
+    subst_re = re.compile(r'^(\s*(?:@\s*)?)(subst\s+.+)$', re.IGNORECASE)
+    copy_rel_re = re.compile(r'^(\s*(?:@\s*)?)(copy\s+\.\\([A-Za-z0-9_.\-]+)\\.+)$', re.IGNORECASE)
+    rel_self_re_cache = {}
 
     rewritten_count = 0
     for cur, dirs, files in os.walk(game_out):
         dirs[:] = [d for d in dirs if d.lower() not in ('ultrasnd', 'cd', 'windows')]
-        existing_subdirs = {d.lower() for d in dirs}
+        base_pats = _compile_dir_pats(cur)
         for fn in files:
             low = fn.lower()
-            if not low.endswith(('.bat', '.cfg', '.ini')) or low == 'dosbox.cfg':
+            is_bat = low.endswith('.bat')
+            is_cfg_ini = low.endswith(('.cfg', '.ini')) and low != 'dosbox.cfg'
+            is_install_dat = low == 'install.dat'
+            if not (is_bat or is_cfg_ini or is_install_dat):
                 continue
             full = os.path.join(cur, fn)
             try:
@@ -362,42 +399,155 @@ def rewriteHardcodedGameRootPaths(gGator):
                 raw = open(full, 'rb').read()
             except OSError:
                 continue
-            # Skip binary .cfg files (e.g. Miles SOUND.CFG)
+            # Skip binary .cfg/.dat files (e.g. Miles SOUND.CFG)
             if b'\x00' in raw[:512]:
                 continue
             text = raw.decode('latin-1')
 
-            if low.endswith('.bat'):
+            if is_bat:
                 # In .bat files:
-                # 1) When on C:, rewrite C:\<subdir>\ -> .\ and C:\<subdir> -> .
-                # 2) When on another drive (e.g. after `D:` in SKY.BAT / DOTTA.BAT),
-                #    use MS-DOS per-drive CWD syntax `C:.\` / `C:.`!
-                # 3) Fix `copy <src> .\` -> `copy <src> .` (MS-DOS 7.1 COMMAND.COM
-                #    rejects trailing backslash on `.` destination).
-                # 4) Guard `cd <dosname>` when <dosname>/ was flattened away (e.g. LOLCD.BAT).
+                # 1) Distinguish child subdirs (keep: C:\ACCLAIM\ -> .\ACCLAIM\) from
+                #    flattened/self dirs (strip: C:\T7G\ -> .\), tracking `cd <subdir>` dynamically.
+                # 2) On another drive (e.g. after `D:`), use `C:.\` / `C:.`.
+                # 3) Fix `copy <src> .\` -> `copy <src> .` (MS-DOS 7.1 rejects trailing `\`).
+                # 4) Strip DOSBox-only `loadfix`, comment `ver set`/`aspect`, guard `subst`.
+                # 5) Guard `cd <dir>` / `copy .\<dir>\...` when `<dir>` does not exist in cur dir.
                 out_lines = []
                 file_switches_drive = bool(
                     re.search(r'(?:^|\s)[d-z]:(?:\s|$)', text, re.IGNORECASE | re.MULTILINE)
                 )
                 on_other_drive = False
                 changed = False
+                cur_bat_dir = cur
+                cur_pats = base_pats
+                cur_base_low = os.path.basename(cur_bat_dir).lower()
+
+                # Special check: Discworld (1995) 1_Start.bat calls `run` when `run.bat` is
+                # missing from eXoDOS dw1.zip and the game lives in DISCWLD.CD\DISC.BAT.
+                discwld_bat = os.path.join(game_out, 'DISCWLD.CD', 'DISC.BAT')
+                missing_root_run = (
+                    low == '1_start.bat'
+                    and os.path.realpath(cur) == os.path.realpath(game_out)
+                    and not os.path.isfile(os.path.join(game_out, 'run.bat'))
+                    and os.path.isfile(discwld_bat)
+                )
+                has_goldtet_cmd = (
+                    low == '1_start.bat'
+                    and 'tetdos' in text.lower()
+                    and 'goldtet' not in text.lower()
+                )
+                goldtet_injected = False
+
                 for ln in text.splitlines(keepends=True):
                     eol = '\r\n' if ln.endswith('\r\n') else ('\n' if ln.endswith('\n') else '')
                     core = ln[:-len(eol)] if eol else ln
                     s = core.strip().lower()
+
+                    if has_goldtet_cmd and not goldtet_injected and (s == 'd:' or s.startswith('tetdos')):
+                        out_lines.append('if not exist C:\\GOLDTET\\NUL md C:\\GOLDTET' + (eol or '\r\n'))
+                        goldtet_injected = True
+                        changed = True
+
                     if re.match(r'^[d-z]:$', s) or re.search(r'\s[d-z]:$', s):
                         on_other_drive = True
                     elif s == 'c:':
                         on_other_drive = False
+                    elif s.startswith(':'):
+                        # Only reset tracked bat dir on top-level menu/audio branch labels,
+                        # NOT inline flow labels like `:vesafound` after `cd .\BIRTHRT`.
+                        lbl = s.lstrip(':').strip()
+                        if lbl in (
+                            'menu', 'menu1', 'menu2', 'start', 'sb', 'sb16', 'sbpro',
+                            'adlib', 'mt32', 'sc55', 'gus', 'gm', 'quit', 'exit', 'end',
+                            'network', 'cd', 'floppy', 'fsb16', 'fmt32', 'epi1', 'epi2', 'epi3',
+                        ):
+                            cur_bat_dir = cur
+                            cur_pats = base_pats
+                            cur_base_low = os.path.basename(cur_bat_dir).lower()
 
                     new_core = core
+
+                    # Fix Discworld (1995) missing root run.bat
+                    if missing_root_run and s in ('call run', 'call run.bat', 'run', 'run.bat'):
+                        out_lines.append('cd DISCWLD.CD\r\n')
+                        out_lines.append('call DISC.BAT\r\n')
+                        changed = True
+                        continue
+
+                    # Fix Tandy-mode SCUMM launchers (Maniac Mansion Enhanced / Zak McKracken Enhanced)
+                    # on VGA/AO486 hardware: switch `maniac p` / `zak prefs` -> EGA (`e`) mode.
+                    if low == '1_start.bat':
+                        if re.match(r'^maniac\s+p\s*$', s):
+                            new_core = 'maniac e'
+                        elif re.match(r'^zak\s+prefs\s*$', s):
+                            new_core = 'zak e'
+
+                    # Epic Pinball CD (`D:\PINBALL\PINBALL`) checks hardcoded `C:\EPIC\PINCD`;
+                    # stage the preconfigured `EPIC\*.*` files there before switching to `D:`.
+                    if (
+                        low == 'run.bat'
+                        and s == 'd:'
+                        and cur_base_low == 'epic'
+                        and os.path.isfile(os.path.join(cur_bat_dir, 'SOUNDCRD.INF'))
+                        and 'c:\\epic\\pincd' not in text.lower()
+                    ):
+                        out_lines.append('if not exist C:\\EPIC\\NUL md C:\\EPIC\r\n')
+                        out_lines.append('if not exist C:\\EPIC\\PINCD\\NUL md C:\\EPIC\\PINCD\r\n')
+                        out_lines.append('copy *.* C:\\EPIC\\PINCD >NUL\r\n')
+                        changed = True
+
+                    # Earthworm Jim 2 CD (`D:\EWJ2`) checks hardcoded `C:\EWJ\SOUND.CFG`;
+                    # stage `.\EWJ\SOUND.CFG` there before switching to `D:`.
+                    if (
+                        low == 'run.bat'
+                        and s == 'd:'
+                        and 'ewj2' in text.lower()
+                        and os.path.isfile(os.path.join(cur_bat_dir, 'EWJ', 'SOUND.CFG'))
+                        and 'c:\\ewj' not in text.lower()
+                    ):
+                        out_lines.append('if not exist C:\\EWJ\\NUL md C:\\EWJ\r\n')
+                        out_lines.append('copy .\\EWJ\\SOUND.CFG C:\\EWJ >NUL\r\n')
+                        changed = True
+
+                    # Strip DOSBox `loadfix [-NNN]`
+                    m_lf = loadfix_re.match(new_core)
+                    if m_lf:
+                        rest = (m_lf.group(2) or '').strip()
+                        new_core = (m_lf.group(1) + rest) if rest else (m_lf.group(1) + 'REM ' + new_core.strip())
+
+                    # Comment DOSBox-only `VER set ...` and `ASPECT ...`
+                    m_dbx = dosbox_only_re.match(new_core)
+                    if m_dbx:
+                        new_core = m_dbx.group(1) + 'REM ' + m_dbx.group(2)
+
+                    # Guard `subst` when C:\DOS\SUBST.EXE is not installed
+                    m_sub = subst_re.match(new_core)
+                    if m_sub:
+                        new_core = m_sub.group(1) + 'if exist C:\\DOS\\SUBST.EXE ' + m_sub.group(2)
+
+                    subdirs, p_keep_slash, p_keep_bare, p_strip_slash, p_strip_bare, p_abs_cd_keep, p_abs_cd_strip = cur_pats
+
+                    # Rewrite C:\<subdir> paths (preserve child subdirs, strip flattened/self)
                     if 'c:\\' in new_core.lower():
-                        if on_other_drive or file_switches_drive:
-                            new_core = pat_slash.sub('C:.\\\\', new_core)
-                            new_core = pat_bare.sub('C:.', new_core)
-                        else:
-                            new_core = pat_slash.sub('.\\\\', new_core)
-                            new_core = pat_bare.sub('.', new_core)
+                        pfx = 'C:.' if (on_other_drive or file_switches_drive) else '.'
+                        if p_keep_slash:
+                            new_core = p_keep_slash.sub(pfx + r'\\\1\\', new_core)
+                        if p_keep_bare:
+                            new_core = p_keep_bare.sub(pfx + r'\\\1', new_core)
+                        if p_strip_slash:
+                            new_core = p_strip_slash.sub(pfx + '\\\\', new_core)
+                        if p_strip_bare:
+                            new_core = p_strip_bare.sub(pfx, new_core)
+
+                    # If we already `cd`'d into a subdir, strip redundant `.\<cur_base>\` prefix
+                    # (e.g. Lighthouse light.bat: `cd lightdos` then `.\lightdos\sier` -> `.\sier`)
+                    if cur_bat_dir != cur and cur_base_low and ('.\\' + cur_base_low + '\\') in new_core.lower():
+                        pat_self = rel_self_re_cache.get(cur_base_low)
+                        if pat_self is None:
+                            pat_self = re.compile(r'(?<![A-Za-z0-9_])\.\\' + re.escape(cur_base_low) + r'\\', re.IGNORECASE)
+                            rel_self_re_cache[cur_base_low] = pat_self
+                        new_core = pat_self.sub('.\\\\', new_core)
+
                     if 'directory' in new_core.lower():
                         new_core = pat_root_dir.sub(r'\1.', new_core)
 
@@ -409,43 +559,151 @@ def rewriteHardcodedGameRootPaths(gGator):
                         if m_cpdir and not m_cpdir.group(1).rstrip().endswith(':'):
                             new_core = m_cpdir.group(1) + m_cpdir.group(2)
 
+                    # Guard `copy .\<missing_dir>\...` (e.g. Ishar 2 save import from .\ishar1\)
+                    m_cprel = copy_rel_re.match(new_core)
+                    if m_cprel and m_cprel.group(3).lower() not in subdirs:
+                        new_core = m_cprel.group(1) + 'if exist .\\' + m_cprel.group(3) + '\\NUL ' + m_cprel.group(2)
+
                     # Disable DOS/4GW virtual memory swapfile (breaks on MS-DOS 7.1 FAT32 with >=16MB RAM)
                     m_vm = dos4gvm_re.match(new_core)
                     if m_vm:
                         new_core = m_vm.group(1) + 'REM ' + m_vm.group(2)
 
-                    # Rewrite absolute DOSBox root `CD \<subdir>\<rest>` (e.g. Gob3 `CD \COKTEL\GOB3`)
-                    # when the batch file already resides inside `<subdir>`.
-                    m_acd = abs_cd_re.match(new_core)
-                    if m_acd and os.path.basename(cur).lower() == m_acd.group(2).lower():
-                        new_core = m_acd.group(1) + m_acd.group(3)
+                    # Rewrite absolute DOSBox root `CD \<subdir>` / `CD \<subdir>\<rest>`
+                    if not on_other_drive:
+                        if p_abs_cd_keep:
+                            m_acdk = p_abs_cd_keep.match(new_core)
+                            if m_acdk:
+                                rest = (m_acdk.group(3) or '').strip()
+                                new_core = m_acdk.group(1) + '.\\' + m_acdk.group(2) + (('\\' + rest) if rest else '')
+                        if p_abs_cd_strip:
+                            m_acds = p_abs_cd_strip.match(new_core)
+                            if m_acds:
+                                target_name = m_acds.group(2).lower()
+                                rest = (m_acds.group(3) or '').strip()
+                                if target_name in (cur_base_low, dosname.lower()):
+                                    if rest:
+                                        new_core = m_acds.group(1) + rest
+                                    else:
+                                        new_core = 'REM ' + new_core
 
-                    if (
-                        not on_other_drive
-                        and os.path.realpath(cur) == os.path.realpath(game_out)
-                        and dosname
-                    ):
+                    # Track relative `cd <subd>` and guard nonexistent `cd <dir>` (e.g. Harvester/Ishar2/LOLCD)
+                    if not on_other_drive:
                         m_cd = cd_line_re.match(new_core)
-                        if (
-                            m_cd
-                            and m_cd.group(2).lower() == dosname.lower()
-                            and m_cd.group(2).lower() not in existing_subdirs
-                        ):
-                            new_core = 'if exist %s\\NUL %s%s%s' % (
-                                m_cd.group(2), m_cd.group(1), m_cd.group(2), m_cd.group(3)
-                            )
+                        if m_cd:
+                            cd_arg = m_cd.group(2).strip().rstrip('\\')
+                            if cd_arg == '..':
+                                parent = os.path.dirname(cur_bat_dir)
+                                if os.path.realpath(parent).startswith(os.path.realpath(game_out)):
+                                    cur_bat_dir = parent
+                                    cur_pats = _compile_dir_pats(cur_bat_dir)
+                                    cur_base_low = os.path.basename(cur_bat_dir).lower()
+                            elif cd_arg not in ('.', '\\'):
+                                clean_rel = cd_arg[2:] if cd_arg.startswith('.\\') else cd_arg
+                                next_dir = os.path.normpath(os.path.join(cur_bat_dir, clean_rel.replace('\\', os.sep)))
+                                # Case-insensitive resolve on POSIX filesystems
+                                if not os.path.isdir(next_dir):
+                                    probe = cur_bat_dir
+                                    ok = True
+                                    for part in clean_rel.split('\\'):
+                                        if not part or part == '.':
+                                            continue
+                                        found_part = None
+                                        try:
+                                            for ent in os.listdir(probe):
+                                                if ent.lower() == part.lower() and os.path.isdir(os.path.join(probe, ent)):
+                                                    found_part = ent
+                                                    break
+                                        except OSError:
+                                            pass
+                                        if found_part is None:
+                                            ok = False
+                                            break
+                                        probe = os.path.join(probe, found_part)
+                                    if ok:
+                                        next_dir = probe
+                                if os.path.isdir(next_dir):
+                                    cur_bat_dir = next_dir
+                                    cur_pats = _compile_dir_pats(cur_bat_dir)
+                                    cur_base_low = os.path.basename(cur_bat_dir).lower()
+                                elif not cd_arg.startswith('\\') and '\\' not in clean_rel and len(clean_rel) > 8 and clean_rel[:8].lower() in subdirs:
+                                    # DOSBox 8.3 truncation compatibility (e.g. Gobliins 2 `CD GOBLIINS2` -> `CD GOBLIINS`)
+                                    short8 = clean_rel[:8]
+                                    new_core = m_cd.group(1) + short8 + m_cd.group(3)
+                                    next8 = os.path.join(cur_bat_dir, short8)
+                                    if not os.path.isdir(next8):
+                                        for ent in os.listdir(cur_bat_dir):
+                                            if ent.lower() == short8.lower() and os.path.isdir(os.path.join(cur_bat_dir, ent)):
+                                                next8 = os.path.join(cur_bat_dir, ent)
+                                                break
+                                    if os.path.isdir(next8):
+                                        cur_bat_dir = next8
+                                        cur_pats = _compile_dir_pats(cur_bat_dir)
+                                        cur_base_low = os.path.basename(cur_bat_dir).lower()
+                                elif not cd_arg.startswith('\\') and (
+                                    clean_rel.lower() == dosname.lower()
+                                    or clean_rel.lower() == cur_base_low
+                                    or clean_rel.lower() in ('ishar1', 'harvest')
+                                ):
+                                    new_core = 'if exist %s\\NUL %s%s%s' % (
+                                        cd_arg, m_cd.group(1), m_cd.group(2), m_cd.group(3)
+                                    )
 
                     if new_core != core:
                         changed = True
-                    out_lines.append(new_core + eol)
+                    # Always emit CRLF in .bat files so MS-DOS 7.1 COMMAND.COM never concatenates LF lines
+                    out_eol = '\r\n' if eol else ''
+                    if eol == '\n':
+                        changed = True
+                    out_lines.append(new_core + out_eol)
                 new_text = ''.join(out_lines)
             else:
+                subdirs, p_keep_slash, p_keep_bare, p_strip_slash, p_strip_bare, _, _ = base_pats
                 new_text = text
                 if 'c:\\' in new_text.lower():
-                    new_text = pat_slash.sub('.\\\\', new_text)
-                    new_text = pat_bare.sub('.', new_text)
+                    if p_keep_slash:
+                        new_text = p_keep_slash.sub(r'.\\\1\\', new_text)
+                    if p_keep_bare:
+                        new_text = p_keep_bare.sub(r'.\\\1', new_text)
+                    if p_strip_slash:
+                        new_text = p_strip_slash.sub('.\\\\', new_text)
+                    if p_strip_bare:
+                        new_text = p_strip_bare.sub('.', new_text)
                 if 'directory' in new_text.lower():
                     new_text = pat_root_dir.sub(r'\1.', new_text)
+                # MDK.CFG requires trailing backslash on `hddata = .\`
+                if low == 'mdk.cfg':
+                    new_text = re.sub(r'(?im)^(\s*hddata\s*=\s*)\.(\s*)$', r'\g<1>.\\\2', new_text)
+                # Build Engine (Duke3D, Shadow Warrior, Blood): eXoDOS ships VESA 2.0
+                # 1024x768 ScreenMode=1 which page-faults DOS/4GW without LFB. Use safe
+                # VGA Mode 13h Screen Buffered (ScreenMode=2, 320x200).
+                if '[screen setup]' in new_text.lower() and re.search(r'(?im)^\s*ScreenMode\s*=\s*1\b', new_text):
+                    m_w = re.search(r'(?im)^\s*ScreenWidth\s*=\s*(\d+)', new_text)
+                    if m_w and int(m_w.group(1)) >= 800:
+                        new_text = re.sub(r'(?im)^(\s*ScreenMode\s*=\s*)1\b', r'\g<1>2', new_text)
+                        new_text = re.sub(r'(?im)^(\s*ScreenWidth\s*=\s*)\d+\b', r'\g<1>320', new_text)
+                        new_text = re.sub(r'(?im)^(\s*ScreenHeight\s*=\s*)\d+\b', r'\g<1>200', new_text)
+                # Daggerfall Z.CFG: cap texturememory/objmemsize at 12000 so 32MB/64MB 486s never OOM
+                if low == 'z.cfg' and 'texturememory' in new_text.lower():
+                    new_text = re.sub(
+                        r'(?im)^(\s*(?:texturememory|objmemsize)\s+)(\d+)',
+                        lambda m: m.group(1) + str(min(int(m.group(2)), 12000)),
+                        new_text,
+                    )
+                # Sierra SCI0 (1988-1990): SNDBLAST.DRV has a hardcoded CPU speed loop that
+                # fails `Unable to initialize your music hardware` on >=33MHz 486/AO486 CPUs.
+                # Switch to ADL.DRV (AdLib OPL2, works on SB16 at any speed) when present.
+                if low.endswith('.cfg') and 'sndblast.drv' in new_text.lower():
+                    try:
+                        has_adl = any(e.lower() == 'adl.drv' for e in os.listdir(cur))
+                    except OSError:
+                        has_adl = False
+                    if has_adl:
+                        new_text = re.sub(
+                            r'(?im)^(\s*soundDrv\s*=\s*)SNDBLAST\.DRV\b',
+                            r'\g<1>ADL.DRV',
+                            new_text,
+                        )
                 # Miles AIL 3.x DIG.INI / MDI.INI: replace -1 autodetect with explicit SB16 IRQ 7 / DMA 1 / DMA16 5
                 if low in ('dig.ini', 'mdi.ini') and 'miles design audio' in new_text.lower() and '220h' in new_text.lower():
                     new_text = re.sub(r'(?im)^(IRQ\s+)-1\b', r'\g<1>7', new_text)
@@ -734,11 +992,15 @@ def convertCD(localPath, gGator, letter='d'):
         # conversion. Warn and emit the imgset line on a best-effort basis instead
         # of crashing; such games are flagged for a per-game override.
         if not os.path.isdir(imgmountDir):
-            gGator.logger.log(
-                '      <WARNING> CD source dir not found for "%s" (%s); '
-                'emitting imgset line without moving CD files - this game likely '
-                'needs a per-game override' % (gGator.game, imgmountDir),
-                gGator.logger.WARNING)
+            already_staged = bool(ntpath.basename(localPath)) and os.path.isfile(
+                os.path.join(gameCDDir, ntpath.basename(localPath))
+            )
+            if not already_staged:
+                gGator.logger.log(
+                    '      <WARNING> CD source dir not found for "%s" (%s); '
+                    'emitting imgset line without moving CD files - this game likely '
+                    'needs a per-game override' % (gGator.game, imgmountDir),
+                    gGator.logger.WARNING)
         else:
             stem_lower = os.path.splitext(ntpath.basename(localPath))[0].lower()
             cue_refs = set()
@@ -849,7 +1111,8 @@ def convertFloppy(localPath, gGator, letter, emit_command=True):
         # Modify and return command line (optional for multi-disk siblings)
         if not emit_command:
             return ''
-        return 'imgset fdd0 "/floppy/' + gGator.game + '/' + ntpath.basename(localPath) + '"\n'
+        dev = 'fdd1' if str(letter).lower() == 'b' else 'fdd0'
+        return 'imgset ' + dev + ' "/floppy/' + gGator.game + '/' + ntpath.basename(localPath) + '"\n'
 
 
 # Convert bootdisk file
@@ -886,7 +1149,10 @@ def convertMountedFolder(letter, localPath, gGator):
     else:
         is_win = gGator.isWin3x() if callable(gGator.isWin3x) else bool(gGator.isWin3x)
         rel = base if is_win else (gGator.game + '\\' + base)
-    return 'subst ' + letter + ': /d\nsubst ' + letter + ': .\\' + rel + '\n'
+    return (
+        'if exist C:\\DOS\\SUBST.EXE subst ' + letter + ': /d\n'
+        'if exist C:\\DOS\\SUBST.EXE subst ' + letter + ': .\\' + rel + '\n'
+    )
 
 
 # Create Setup.bat file

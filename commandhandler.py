@@ -23,9 +23,19 @@ class CommandHandler:
             else:
                 fileName = fileName[0:5] + str(cdCount)
         # TESTCASE : Ripper (1996) / ripper shouldn't enter here
-        if os.path.exists(os.path.join(path, fileName + fileExt)) and (
-                fileName + fileExt) != originalFile.lower() and cdCount is None:
-            fileName = fileName[0:6] + "1"
+        # Case-insensitive collision avoidance (e.g. Populous two .IMA floppies)
+        try:
+            existing_lower = {e.lower() for e in os.listdir(path)}
+        except OSError:
+            existing_lower = set()
+        if (fileName + fileExt).lower() in existing_lower and (
+                fileName + fileExt).lower() != originalFile.lower() and cdCount is None:
+            stem = fileName[0:6]
+            for idx in range(1, 10):
+                cand = stem + str(idx)
+                if (cand + fileExt).lower() not in existing_lower:
+                    fileName = cand
+                    break
         # Double rename file to avoid trouble with case on Windows
         source = os.path.join(path, originalFile)
         targetTemp = os.path.join(path, fileName + "1" + fileExt)

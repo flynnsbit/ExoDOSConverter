@@ -134,6 +134,7 @@ class ConfConverter:
             retroDosboxBat.write("set ULTRADIR=C:\\%s\\ULTRASND\n" % gGator.game)
 
         whereWeAt = [gGator.getLocalGameOutputDir()]  # Identify where we at in generated set
+        self._mountCSubpath = None
         for cmdline in cmdlines:
             # keep conf in dosbox.cfg but comment it
             if self.conversionConf['useDebugMode']:
@@ -142,9 +143,20 @@ class ConfConverter:
 
     # Convert command line to dosbox.bat
     def __convertLine__(self, cmdline, retroDosboxBat, gGator, whereWeAt):
-        cutLines = ["cd ..", "cls", "mount c", "#", "exit", "echo off", "echo on"]
+        cutLines = ["cd ..", "cls", "mount c", "#", "exit", "echo off", "echo on", "aspect ", "ver set "]
         # always remove @
         cmdline = cmdline.lstrip('@ ')
+        # Preserve nested `mount c .\eXoDOS\<dosname>\<subpath>` (e.g. Master of Orion II -> MPS\ORION2,
+        # Transarctica -> trans) so we emit `cd <subpath>` when switching to C:.
+        if cmdline.lower().startswith("mount c "):
+            rest = cmdline[len("mount c "):].strip().strip('"').rstrip('\\/')
+            reduced = self.commandHandler.reducePath(rest, gameInternalBatFile=False).strip()
+            parts = [p for p in reduced.replace('/', '\\').split('\\') if p and p != '.']
+            if parts and parts[0].lower() == str(gGator.game).lower():
+                parts = parts[1:]
+            if parts:
+                self._mountCSubpath = '\\'.join(parts)
+            return
         if self.commandHandler.useLine(cmdline, cutLines):
             if cmdline.lower().startswith("c:"):
                 retroDosboxBat.write(cmdline)
@@ -152,6 +164,12 @@ class ConfConverter:
                     # First add move into game subdir
                     retroDosboxBat.write("cd %s\n" % gGator.game)
                     whereWeAt.append(gGator.game)
+                if getattr(self, '_mountCSubpath', None):
+                    sub = self._mountCSubpath
+                    self.logger.log("    preserve mount c subpath -> cd %s" % sub)
+                    retroDosboxBat.write("cd %s\n" % sub)
+                    whereWeAt.extend(sub.split('\\'))
+                    self._mountCSubpath = None
             # remove cd to gamedir as it is already done, but keep others cd
             elif cmdline.lower().startswith("cd "):
                 path = self.commandHandler.reducePathExoPart(cmdline.lstrip(' ').rstrip('\n\r ').split(" ")[-1].rstrip('\n\r '))

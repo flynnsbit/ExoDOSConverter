@@ -829,6 +829,36 @@ class DosforgeVhdBuilder:
                             '  <WARNING> SX.OVL patch skipped (%s): %s' % (fpath, exc),
                             self.logger.WARNING,
                         )
+                elif low == 'sound.cfg':
+                    # Dark Sun II: Wake of the Ravager — Miles Real-Mode SOUND.CFG ships
+                    # with SB Pro IRQ 5 (0x05) while AO486/MiSTer SB16 uses IRQ 7 (0x07),
+                    # causing Mel Fatal Error #26 (DSP Detect Fail).
+                    fpath = os.path.join(root, fn)
+                    try:
+                        data = open(fpath, 'rb').read()
+                        ds2_sig = (
+                            b'\x20\x02\x05\x00\x01\x00\x01\x00z\x00'
+                            b'\x20\x02\x05\x00\x01\x00\x01\x00z\x00'
+                            b'\x0b\x00sbp2fm.adv\x00\x00\x00\x00sbpdig.adv'
+                        )
+                        if len(data) <= 128 and data.startswith(ds2_sig):
+                            bak = os.path.join(root, 'SOUND.ORG')
+                            if not os.path.exists(bak):
+                                shutil.copy2(fpath, bak)
+                            patched = bytearray(data)
+                            patched[2] = 0x07
+                            patched[12] = 0x07
+                            with open(fpath, 'wb') as out_fh:
+                                out_fh.write(patched)
+                            self.logger.log(
+                                '  Applied Dark Sun II SOUND.CFG SB IRQ 5->7 fix to %s (backup: SOUND.ORG)'
+                                % os.path.relpath(fpath, payloadDir)
+                            )
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> SOUND.CFG patch skipped (%s): %s' % (fpath, exc),
+                            self.logger.WARNING,
+                        )
 
     def _stageRootPointerFiles(self, vhdPath, payloadDir, fatFormat):
         """Stage root-level 8.3 path pointer files (like LucasArts `C:\\TIE.CD`)
@@ -844,6 +874,8 @@ class DosforgeVhdBuilder:
         if not os.path.isdir(games_dir):
             return
         tie_games = []
+        wc3_games = []
+        hexendk_games = []
         for entry in os.listdir(games_dir):
             gpath = os.path.join(games_dir, entry)
             tie_cd = os.path.join(gpath, 'TIE.CD')
@@ -853,7 +885,18 @@ class DosforgeVhdBuilder:
                     sub = raw[3:].strip('\\')
                     if sub and os.path.isdir(os.path.join(gpath, sub)):
                         tie_games.append((entry, sub))
-        if not tie_games:
+            wc3_dir = os.path.join(gpath, 'WC3')
+            wc3_cfg = os.path.join(wc3_dir, 'WC3.CFG')
+            if os.path.isfile(wc3_cfg) and os.path.getsize(wc3_cfg) == 126:
+                raw_wc3 = open(wc3_cfg, 'rb').read()
+                if raw_wc3[76:83].lower() == b'c:\\wc3\\':
+                    wc3_games.append((entry, 'WC3'))
+            hexdk_loc = os.path.join(gpath, 'HEXENDK', 'LOCATION.STR')
+            if os.path.isfile(hexdk_loc) and os.path.isdir(os.path.join(gpath, 'HEXEN')):
+                loc_txt = open(hexdk_loc, 'rb').read().decode('latin-1', errors='ignore')
+                if 'DIR=\\HEXEN' in loc_txt.upper():
+                    hexendk_games.append((entry, 'HEXENDK/LOCATION.STR', 'HEXEN'))
+        if not tie_games and not wc3_games and not hexendk_games:
             return
         mdir_bin = shutil.which('mdir')
         mcopy_bin = shutil.which('mcopy')
@@ -872,12 +915,13 @@ class DosforgeVhdBuilder:
                 return
             img_spec = '%s@@%d' % (vhdPath, part_lba * 512)
             out = subprocess.check_output([mdir_bin, '-i', img_spec, '::/GAMES'], text=True, errors='replace')
-            for gname, sub in tie_games:
-                short_name = ''
+            def _find_short(gname):
                 for ln in out.splitlines():
                     if gname in ln:
-                        short_name = ln.split()[0]
-                        break
+                        return ln.split()[0]
+                return ''
+            for gname, sub in tie_games:
+                short_name = _find_short(gname)
                 if not short_name:
                     continue
                 target_path = ('C:\\GAMES\\%s\\%s' % (short_name, sub)).encode('ascii')
@@ -887,6 +931,50 @@ class DosforgeVhdBuilder:
                 try:
                     subprocess.run([mcopy_bin, '-o', '-i', img_spec, tmp, '::/TIE.CD'], check=True)
                     self.logger.log('  Staged root pointer C:\\TIE.CD -> %s' % target_path.decode('ascii'))
+                finally:
+                    os.unlink(tmp)
+            for gname, sub in wc3_games:
+                short_name = _find_short(gname)
+                if not short_name:
+                    continue
+                new_field = ('c:\\games\\%s\\%s\\' % (short_name.lower(), sub.lower())).encode('ascii')
+                if len(new_field) >= 50:
+                    continue
+                padded = new_field + b'\x00' * (50 - len(new_field))
+                gpath = os.path.join(games_dir, gname, sub)
+                rel_cfgs = ['WC3.CFG'] + [os.path.join(sd, 'WC3.CFG') for sd in ('sb16', 'mt32', 'sc55')]
+                for rel_cfg in rel_cfgs:
+                    src_cfg = os.path.join(gpath, rel_cfg)
+                    if not os.path.isfile(src_cfg) or os.path.getsize(src_cfg) != 126:
+                        continue
+                    raw_cfg = bytearray(open(src_cfg, 'rb').read())
+                    if raw_cfg[76:83].lower() != b'c:\\wc3\\':
+                        continue
+                    raw_cfg[76:126] = padded
+                    with tempfile.NamedTemporaryFile('wb', delete=False) as tf:
+                        tf.write(raw_cfg)
+                        tmp = tf.name
+                    try:
+                        vhd_dest = '::/GAMES/%s/%s/%s' % (gname, sub, rel_cfg.replace(os.sep, '/'))
+                        subprocess.run([mcopy_bin, '-o', '-i', img_spec, tmp, vhd_dest], check=True)
+                    finally:
+                        os.unlink(tmp)
+                self.logger.log('  Patched WC3.CFG install path -> %s' % new_field.decode('ascii'))
+            for gname, rel_loc, target_sub in hexendk_games:
+                short_name = _find_short(gname)
+                if not short_name:
+                    continue
+                src_loc = os.path.join(games_dir, gname, rel_loc.replace('/', os.sep))
+                txt = open(src_loc, 'rb').read().decode('latin-1', errors='ignore')
+                new_dir = '\\GAMES\\%s\\%s' % (short_name, target_sub)
+                patched_txt = re.sub(r'(?im)^DIR=\\HEXEN\s*$', lambda _m: 'DIR=' + new_dir, txt)
+                with tempfile.NamedTemporaryFile('wb', delete=False) as tf:
+                    tf.write(patched_txt.encode('latin-1'))
+                    tmp = tf.name
+                try:
+                    vhd_dest = '::/GAMES/%s/%s' % (gname, rel_loc)
+                    subprocess.run([mcopy_bin, '-o', '-i', img_spec, tmp, vhd_dest], check=True)
+                    self.logger.log('  Patched %s -> DIR=%s' % (rel_loc, new_dir))
                 finally:
                     os.unlink(tmp)
             if str(fatFormat).lower() == 'fat32':
