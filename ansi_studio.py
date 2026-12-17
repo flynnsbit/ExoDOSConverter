@@ -75,11 +75,16 @@ def default_ai_cache_dir() -> str:
     )
     if env_dir:
         return env_dir
-    primary = os.path.expanduser("~/Library/Application Support/eXoDOS Toolkit/ai_ansi_cache")
-    legacy = os.path.expanduser("~/Library/Application Support/MisterDOSPack/ai_ansi_cache")
-    if not os.path.exists(primary) and os.path.exists(legacy):
-        return legacy
-    return primary
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        return os.path.join(base, "eXoDOS Toolkit", "ai_ansi_cache")
+    if sys.platform == "darwin":
+        primary = os.path.expanduser("~/Library/Application Support/eXoDOS Toolkit/ai_ansi_cache")
+        legacy = os.path.expanduser("~/Library/Application Support/MisterDOSPack/ai_ansi_cache")
+        if not os.path.exists(primary) and os.path.exists(legacy):
+            return legacy
+        return primary
+    return os.path.expanduser("~/.cache/exodos-toolkit/ai_ansi_cache")
 
 
 # =============================================================================

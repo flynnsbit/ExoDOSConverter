@@ -62,6 +62,9 @@ def _choose_work_parent(out_root: str) -> tuple[str, bool]:
 
     if sys.platform == "darwin":
         ssd_work = os.path.expanduser("~/Library/Caches/eXoDOS Toolkit/work")
+    elif sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+        ssd_work = os.path.join(base, "eXoDOS Toolkit", "work")
     else:
         ssd_work = os.path.join(tempfile.gettempdir(), "exodos-toolkit-work")
     os.makedirs(ssd_work, exist_ok=True)

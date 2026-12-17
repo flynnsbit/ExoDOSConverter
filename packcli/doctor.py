@@ -22,13 +22,36 @@ _DARWIN_VHD_TOOLS = (
 )
 
 
+_WIN32_VHD_TOOLS = (
+    "qemu-img",
+    "qemu-system-i386",
+    "mformat",
+    "mcopy",
+    "mmd",
+    "mattrib",
+)
+
+
 def _which(name: str) -> str | None:
     found = shutil.which(name)
     if found:
         return found
+    home = Path.home()
+    if sys.platform == "win32":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
+        prefixes = (
+            local_app / "eXoDOS Toolkit" / "runtime" / "bin",
+            home / ".exodos-toolkit" / "bin",
+            Path("C:/Program Files/qemu"),
+        )
+        for directory in prefixes:
+            for ext in (".exe", ".cmd", ".bat", ""):
+                candidate = directory / f"{name}{ext}"
+                if candidate.is_file():
+                    return str(candidate)
+        return None
     if sys.platform != "darwin":
         return None
-    home = Path.home()
     prefixes = (
         home / ".exodos-toolkit" / "prefix" / "bin",
         home / ".exodos-toolkit" / "bin",
@@ -203,7 +226,7 @@ def run_doctor() -> int:
     _ok(f"default output: {out}")
 
     # Linux VHD create uses qemu-nbd and wants passwordless sudo.
-    # macOS uses mtools and does not.
+    # macOS and Windows use mtools and do not.
     if sys.platform == "darwin":
         _ok("macOS VHD create uses mtools (no sudo, no NBD)")
         missing_tools = [name for name in _DARWIN_VHD_TOOLS if _which(name) is None]
@@ -216,6 +239,18 @@ def run_doctor() -> int:
             failed += 1
         else:
             _ok("qemu, mtools, and cabextract are on PATH")
+    elif sys.platform == "win32":
+        _ok("Windows VHD create uses mtools + expand.exe (no admin, no NBD)")
+        missing_tools = [name for name in _WIN32_VHD_TOOLS if _which(name) is None]
+        if missing_tools:
+            _bad(
+                "missing Windows tools: "
+                + ", ".join(missing_tools)
+                + " — bundle or install qemu & mtools"
+            )
+            failed += 1
+        else:
+            _ok("qemu and mtools are available")
     elif shutil.which("sudo"):
         r = subprocess.run(
             ["sudo", "-n", "true"], capture_output=True, timeout=5
