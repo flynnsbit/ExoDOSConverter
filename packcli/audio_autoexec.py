@@ -17,6 +17,7 @@ PackTarget = Literal["mister", "picomem", "picogus", "picoide"]
 
 BLASTER_VALUE = "A220 I7 D1 H5 P330 T6"
 ULTRASND_VALUE = "240,1,1,5,5"
+MISTER_ULTRASND_VALUE = "240,3,3,5,5"
 
 # Marker region rewritten wholesale so mode switches stay clean.
 _BEGIN = "REM --- mister-pack audio begin ---"
@@ -49,6 +50,7 @@ def audio_block(mode: AudioMode, target: PackTarget | str = "mister") -> str:
     """CRLF-free LF block (caller converts to CRLF for DOS)."""
     target = normalize_target(str(target))
     mode = normalize_audio_mode(str(mode))
+    ultrasnd_val = MISTER_ULTRASND_VALUE if target == "mister" else ULTRASND_VALUE
     lines = [_BEGIN]
     if mode == "sb":
         lines.extend(
@@ -58,6 +60,18 @@ def audio_block(mode: AudioMode, target: PackTarget | str = "mister") -> str:
                 f"SET BLASTER={BLASTER_VALUE}",
             ]
         )
+        if target == "mister":
+            # Also configure eXoDOS-default Gravis UltraSound (Port 240, DMA 3, IRQ 5)
+            # so SB16 (220/I7/D1/H5) and GUS (240/D3/I5) coexist with zero conflict
+            # on z486 cores with GUS enabled; ULTRINIT exits silently if no GUS is present.
+            lines.extend(
+                [
+                    "REM Gravis UltraSound eXoDOS defaults (conflict-free with SB16)",
+                    f"SET ULTRASND={ultrasnd_val}",
+                    r"SET ULTRADIR=C:\ULTRASND",
+                    r"IF EXIST C:\ULTRASND\ULTRINIT.EXE C:\ULTRASND\ULTRINIT.EXE -ej >NUL",
+                ]
+            )
         lines.extend(_audio_init_lines(mode, target))
     else:
         lines.extend(
@@ -65,11 +79,15 @@ def audio_block(mode: AudioMode, target: PackTarget | str = "mister") -> str:
                 "REM Sound Blaster env (many titles still read BLASTER)",
                 r"IF EXIST C:\DRIVERS\SBCTL.EXE LOADHIGH C:\DRIVERS\SBCTL.EXE I7 T6",
                 f"SET BLASTER={BLASTER_VALUE}",
-                "REM Gravis UltraSound / PicoGUS (DMA 1,1 + IRQ 5,5)",
-                f"SET ULTRASND={ULTRASND_VALUE}",
+                f"REM Gravis UltraSound ({ultrasnd_val})",
+                f"SET ULTRASND={ultrasnd_val}",
                 r"SET ULTRADIR=C:\ULTRASND",
             ]
         )
+        if target == "mister":
+            lines.append(
+                r"IF EXIST C:\ULTRASND\ULTRINIT.EXE C:\ULTRASND\ULTRINIT.EXE -ej >NUL"
+            )
         lines.extend(_audio_init_lines(mode, target))
     lines.append(_END)
     return "\n".join(lines)
@@ -214,20 +232,20 @@ def apply_audio_mode(
         else:
             text = hw + "\n" + text
 
-    # PATH: always include PICOMEM + PICOGUS tools; ULTRASND for gus
+    # PATH: always include PICOMEM + PICOGUS tools; ULTRASND for gus or mister (SB+GUS coexistence)
     if re.search(r"(?im)^\s*PATH\s*=", text):
 
         def path_fix(m: re.Match) -> str:
             p = m.group(0)
             up = p.upper()
             need = [r"C:\PICOMEM", r"C:\DRIVERS\PICOGUS", r"C:\DRIVERS\HW"]
-            if mode == "gus":
+            if mode == "gus" or target == "mister":
                 need.insert(0, r"C:\ULTRASND")
             for token in need:
                 if token.upper() not in up:
                     p = p.rstrip() + ";" + token
                     up = p.upper()
-            if mode == "sb":
+            if mode == "sb" and target != "mister":
                 p = re.sub(r";?\s*C:\\ULTRASND\s*", "", p, flags=re.I)
                 p = re.sub(r"=\s*;", "=", p)
             return p

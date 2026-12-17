@@ -51,3 +51,14 @@ def test_auto_size():
 
 def test_capabilities_labels():
     assert get_capabilities("msdos622").label.startswith("MS-DOS 6.22")
+
+
+def test_mister_sb_coexists_with_exodos_gus():
+    _, aut = render_boot_files("msdos71", audio="sb", target="mister")
+    assert b"SET BLASTER=A220 I7 D1 H5 P330 T6" in aut
+    assert b"SET ULTRASND=240,3,3,5,5" in aut
+    assert b"SET ULTRADIR=C:\\ULTRASND" in aut
+    assert b"ULTRINIT.EXE -ej >NUL" in aut
+    assert b"C:\\ULTRASND" in aut
+    # Ensure pure CRLF
+    assert b"\r\n" in aut and b"\n" not in aut.replace(b"\r\n", b"")
