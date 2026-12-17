@@ -152,9 +152,11 @@ class ConfConverter:
             rest = cmdline[len("mount c "):].strip().strip('"').rstrip('\\/')
             reduced = self.commandHandler.reducePath(rest, gameInternalBatFile=False).strip()
             parts = [p for p in reduced.replace('/', '\\').split('\\') if p and p != '.']
+            if parts and parts[0].lower() in ('exodos', 'exo'):
+                parts = parts[1:]
             if parts and parts[0].lower() == str(gGator.game).lower():
                 parts = parts[1:]
-            if parts:
+            if parts and os.path.isdir(os.path.join(gGator.getLocalGameDataOutputDir(), *parts)):
                 self._mountCSubpath = '\\'.join(parts)
             return
         if self.commandHandler.useLine(cmdline, cutLines):

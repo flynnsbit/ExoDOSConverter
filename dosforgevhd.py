@@ -752,6 +752,7 @@ class DosforgeVhdBuilder:
         MiSTer AO486 / z486 / PS/2 mouse bugs, always preserving an `.ORG` backup.
         """
         games_dir = os.path.join(payloadDir, 'GAMES')
+        games_dir = os.path.join(payloadDir, 'GAMES')
         if not os.path.isdir(games_dir):
             return
 
@@ -859,6 +860,198 @@ class DosforgeVhdBuilder:
                             '  <WARNING> SOUND.CFG patch skipped (%s): %s' % (fpath, exc),
                             self.logger.WARNING,
                         )
+                elif low == 'mdo.cfg':
+                    # Coktel Vision CD games (Gobliiins 1/2 CD) ship MDO.CFG with SB IRQ 5 at byte 10;
+                    # update to IRQ 7 to match AO486/MiSTer SB16 (`SET BLASTER=A220 I7 D1 H5`).
+                    fpath = os.path.join(root, fn)
+                    try:
+                        data = open(fpath, 'rb').read()
+                        if len(data) == 41 and data[:12] == b'\x00\x00%\x00\x05@\x00\x01\x01\x00\x05\x00':
+                            bak = os.path.join(root, 'MDO.ORG')
+                            if not os.path.exists(bak):
+                                shutil.copy2(fpath, bak)
+                            patched = bytearray(data)
+                            patched[10] = 0x07
+                            with open(fpath, 'wb') as out_fh:
+                                out_fh.write(patched)
+                            self.logger.log(
+                                '  Applied Coktel MDO.CFG SB IRQ 5->7 fix to %s (backup: MDO.ORG)'
+                                % os.path.relpath(fpath, payloadDir)
+                            )
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> MDO.CFG patch skipped (%s): %s' % (fpath, exc),
+                            self.logger.WARNING,
+                        )
+                elif low == 'ultimaii.exe':
+                    # Ultima II Upgrade (`upgrade/ULTIMAII.EXE`, 37344 bytes) has a corrupt DOS MZ
+                    # file-size header (cblp=400, cp=100 -> 51088 bytes). DOSBox ignores the header
+                    # mismatch, while real MS-DOS 7.1 INT 21h AH=4Bh rejects it with
+                    # "Error launching Ultima II". Fix header to cblp=480, cp=73 (= 37344 bytes).
+                    fpath = os.path.join(root, fn)
+                    try:
+                        sibs = {f.lower() for f in files}
+                        if 'ultima2.com' in sibs:
+                            data = open(fpath, 'rb').read()
+                            if len(data) == 37344 and data[:2] == b'MZ':
+                                cblp, cp = struct.unpack_from('<HH', data, 2)
+                                hdr_sz = (cp - 1) * 512 + (cblp if cblp else 512)
+                                if hdr_sz == 51088:
+                                    bak = os.path.join(root, 'ULTIMAII.ORG')
+                                    if not os.path.exists(bak):
+                                        shutil.copy2(fpath, bak)
+                                    patched = bytearray(data)
+                                    struct.pack_into('<HH', patched, 2, 480, 73)
+                                    with open(fpath, 'wb') as out_fh:
+                                        out_fh.write(patched)
+                                    self.logger.log(
+                                        '  Applied Ultima II ULTIMAII.EXE MZ header size fix to %s (backup: ULTIMAII.ORG)'
+                                        % os.path.relpath(fpath, payloadDir)
+                                    )
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> ULTIMAII.EXE patch skipped (%s): %s' % (fpath, exc),
+                            self.logger.WARNING,
+                        )
+                elif low == 'l2.rko':
+                    # Lemmings 2: The Tribes (`L2.RKO`) calls DOS INT 25h (FAT16-only absolute
+                    # sector read) in an infinite retry loop (`cd 25 73 03 9d eb d3 9d`) to
+                    # checksum the boot sector. On MS-DOS 7.1 FAT32, INT 25h always returns CF=1,
+                    # hanging the game forever after "bytes free". Patch `jnc +3` -> `jmp +3`.
+                    fpath = os.path.join(root, fn)
+                    try:
+                        data = open(fpath, 'rb').read()
+                        pat = b'\xcd\x25\x73\x03\x9d\xeb\xd3\x9d'
+                        idx = data.find(pat)
+                        if idx != -1:
+                            bak = os.path.join(root, 'L2.ORG')
+                            if not os.path.exists(bak):
+                                shutil.copy2(fpath, bak)
+                            patched = bytearray(data)
+                            patched[idx + 2] = 0xeb
+                            with open(fpath, 'wb') as out_fh:
+                                out_fh.write(patched)
+                            self.logger.log(
+                                '  Applied Lemmings 2 L2.RKO FAT32 INT 25h fix to %s (backup: L2.ORG)'
+                                % os.path.relpath(fpath, payloadDir)
+                            )
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> L2.RKO patch skipped (%s): %s' % (fpath, exc),
+                            self.logger.WARNING,
+                        )
+                elif low == 'bthorne.exe':
+                    # Blackthorne (1994):
+                    # 1) BTHORNE.EXE compares a live BIOS/hardware hash against DATA.DAT[1432]
+                    #    (computed on DOSBox's BIOS) and locks out real hardware/MiSTer/QEMU.
+                    # 2) Its Mode-X vsync frame-wait loop at img 0x0113 can spin with IF=0
+                    #    under EMM386/QEMM V86 mode; emit `sti` before waiting on [0x5800].
+                    # 3) Guard bthorne/run.bat's redundant 1.66 MB `copy .\sb16\*.* .` with
+                    #    sb16.sel so default SoundBlaster launch does not stall copying over itself.
+                    fpath = os.path.join(root, fn)
+                    try:
+                        data = open(fpath, 'rb').read()
+                        pat_bios = bytes.fromhex('2b06782aa3782a5b50ffe3')
+                        pat_wait = bytes.fromhex('833e0058007ff9c3')
+                        if len(data) == 91536 and data[0xe82:0xe82 + len(pat_bios)] == pat_bios and data[0x313:0x313 + len(pat_wait)] == pat_wait:
+                            bak = os.path.join(root, 'BTHORNE.ORG')
+                            if not os.path.exists(bak):
+                                shutil.copy2(fpath, bak)
+                            patched = bytearray(data)
+                            patched[0xe82:0xe86] = bytes.fromhex('33c09090')
+                            patched[0x214:0x21d] = bytes.fromhex('fb833e0058007ff9c3')
+                            patched[0x313:0x316] = bytes.fromhex('e9fefe')
+                            with open(fpath, 'wb') as out_fh:
+                                out_fh.write(patched)
+                            self.logger.log(
+                                '  Applied Blackthorne BTHORNE.EXE BIOS-lock & STI-vsync fix to %s (backup: BTHORNE.ORG)'
+                                % os.path.relpath(fpath, payloadDir)
+                            )
+                        run_bat = os.path.join(root, 'run.bat')
+                        if not os.path.isfile(run_bat):
+                            run_bat = os.path.join(root, 'RUN.BAT')
+                        if os.path.isfile(run_bat):
+                            rb_raw = open(run_bat, 'rb').read()
+                            if b'copy .\\sb16\\*.* .' in rb_raw and b'sb16.sel' not in rb_raw:
+                                rb_new = (
+                                    rb_raw
+                                    .replace(
+                                        b'copy .\\sb16\\*.* .',
+                                        b'if not exist sb16.sel copy /y .\\sb16\\*.* .\r\n'
+                                        b'if exist gus.sel del gus.sel\r\n'
+                                        b'if exist sc55.sel del sc55.sel\r\n'
+                                        b'if not exist sb16.sel echo sb16>sb16.sel'
+                                    )
+                                    .replace(
+                                        b'copy .\\gus\\*.* .',
+                                        b'if not exist gus.sel copy /y .\\gus\\*.* .\r\n'
+                                        b'if exist sb16.sel del sb16.sel\r\n'
+                                        b'if exist sc55.sel del sc55.sel\r\n'
+                                        b'if not exist gus.sel echo gus>gus.sel'
+                                    )
+                                    .replace(
+                                        b'copy .\\sc55\\*.* .',
+                                        b'if not exist sc55.sel copy /y .\\sc55\\*.* .\r\n'
+                                        b'if exist sb16.sel del sb16.sel\r\n'
+                                        b'if exist gus.sel del gus.sel\r\n'
+                                        b'if not exist sc55.sel echo sc55>sc55.sel'
+                                    )
+                                )
+                                with open(run_bat, 'wb') as out_fh:
+                                    out_fh.write(rb_new)
+                                sel_path = os.path.join(root, 'sb16.sel')
+                                if not os.path.exists(sel_path):
+                                    with open(sel_path, 'wb') as out_fh:
+                                        out_fh.write(b'sb16\r\n')
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> BTHORNE.EXE patch skipped (%s): %s' % (fpath, exc),
+                            self.logger.WARNING,
+                        )
+                elif low == 'univbe.drv':
+                    # Flight Unlimited (1995) ships a DOSBox S3 Trio64-hardcoded UNIVBE.DRV
+                    # that black-screens on real VBE 2.0 / AO486 / QEMU VGA adapters.
+                    # Renaming it to UNIVBE.ORG lets flight.exe use native VESA cleanly.
+                    fpath = os.path.join(root, fn)
+                    try:
+                        sibs = {f.lower() for f in files}
+                        if 'flight.bat' in sibs and 'video.bat' in sibs:
+                            bak = os.path.join(root, 'UNIVBE.ORG')
+                            if not os.path.exists(bak):
+                                os.rename(fpath, bak)
+                            else:
+                                os.remove(fpath)
+                            self.logger.log(
+                                '  Renamed DOSBox S3-specific %s -> UNIVBE.ORG for native VESA compatibility'
+                                % os.path.relpath(fpath, payloadDir)
+                            )
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> UNIVBE.DRV rename skipped (%s): %s' % (fpath, exc),
+                            self.logger.WARNING,
+                        )
+                elif low == 'ssg.exe':
+                    # Super Solvers: Gizmos & Gadgets (1993) fails VGA autodetection on
+                    # Bochs/SeaVGABIOS/AO486 unless launched with `-gv` (documented in READ_1ST.TXT).
+                    try:
+                        sibs = {f.lower() for f in files}
+                        if 'gizmo000.dat' in sibs:
+                            for sf in files:
+                                if sf.lower() == '1_start.bat':
+                                    sbat = os.path.join(root, sf)
+                                    raw_sb = open(sbat, 'rb').read().strip()
+                                    if raw_sb.lower() in (b'ssg', b'ssg.exe', b'call ssg', b'call ssg.bat'):
+                                        with open(sbat, 'wb') as out_fh:
+                                            out_fh.write(b'ssg.exe -gv -sb\r\n')
+                                        self.logger.log(
+                                            '  Applied Gizmos & Gadgets `-gv -sb` VGA force flag to %s'
+                                            % os.path.relpath(sbat, payloadDir)
+                                        )
+                    except Exception as exc:
+                        self.logger.log(
+                            '  <WARNING> SSG 1_Start.bat patch skipped (%s): %s' % (root, exc),
+                            self.logger.WARNING,
+                        )
 
     def _stageRootPointerFiles(self, vhdPath, payloadDir, fatFormat):
         """Stage root-level 8.3 path pointer files (like LucasArts `C:\\TIE.CD`)
@@ -876,6 +1069,8 @@ class DosforgeVhdBuilder:
         tie_games = []
         wc3_games = []
         hexendk_games = []
+        epic_games = []
+        priv2_games = []
         for entry in os.listdir(games_dir):
             gpath = os.path.join(games_dir, entry)
             tie_cd = os.path.join(gpath, 'TIE.CD')
@@ -896,7 +1091,17 @@ class DosforgeVhdBuilder:
                 loc_txt = open(hexdk_loc, 'rb').read().decode('latin-1', errors='ignore')
                 if 'DIR=\\HEXEN' in loc_txt.upper():
                     hexendk_games.append((entry, 'HEXENDK/LOCATION.STR', 'HEXEN'))
-        if not tie_games and not wc3_games and not hexendk_games:
+            epic_ini = os.path.join(gpath, 'EPIC.INI')
+            if os.path.isfile(epic_ini) and os.path.isdir(os.path.join(gpath, 'EPIC')):
+                epic_games.append((entry, 'EPIC'))
+            priv2_cfg = os.path.join(gpath, 'dark', 'DARK.CFG')
+            if not os.path.isfile(priv2_cfg):
+                priv2_cfg = os.path.join(gpath, 'DARK', 'DARK.CFG')
+            if os.path.isfile(priv2_cfg):
+                pdir = os.path.dirname(priv2_cfg)
+                if any(f.lower() == 'vesa480.dll' for f in os.listdir(pdir)):
+                    priv2_games.append((entry, os.path.basename(pdir)))
+        if not (tie_games or wc3_games or hexendk_games or epic_games or priv2_games):
             return
         mdir_bin = shutil.which('mdir')
         mcopy_bin = shutil.which('mcopy')
@@ -977,6 +1182,38 @@ class DosforgeVhdBuilder:
                     self.logger.log('  Patched %s -> DIR=%s' % (rel_loc, new_dir))
                 finally:
                     os.unlink(tmp)
+            for gname, sub in epic_games:
+                short_name = _find_short(gname)
+                if not short_name:
+                    continue
+                ini_bytes = ('[EPIC]\r\nPINCD="C:\\GAMES\\%s\\%s\\"\r\n' % (short_name, sub)).encode('ascii')
+                with tempfile.NamedTemporaryFile('wb', delete=False) as tf:
+                    tf.write(ini_bytes)
+                    tmp = tf.name
+                try:
+                    subprocess.run([mcopy_bin, '-o', '-i', img_spec, tmp, '::/EPIC.INI'], check=True)
+                    self.logger.log('  Staged root pointer C:\\EPIC.INI -> C:\\GAMES\\%s\\%s' % (short_name, sub))
+                finally:
+                    os.unlink(tmp)
+            for gname, sub in priv2_games:
+                short_name = _find_short(gname)
+                if not short_name:
+                    continue
+                src_cfg = os.path.join(games_dir, gname, sub, 'DARK.CFG')
+                if not os.path.isfile(src_cfg):
+                    continue
+                lines = open(src_cfg, 'rb').read().decode('latin-1', errors='ignore').splitlines(keepends=True)
+                if len(lines) >= 2 and lines[1].strip() in ('.', '.\\', 'C:\\DARK', 'c:\\dark'):
+                    lines[1] = 'C:\\GAMES\\%s\\%s\r\n' % (short_name, sub.upper())
+                    with tempfile.NamedTemporaryFile('wb', delete=False) as tf:
+                        tf.write(''.join(lines).encode('latin-1'))
+                        tmp = tf.name
+                    try:
+                        vhd_dest = '::/GAMES/%s/%s/DARK.CFG' % (gname, sub)
+                        subprocess.run([mcopy_bin, '-o', '-i', img_spec, tmp, vhd_dest], check=True)
+                        self.logger.log('  Patched Privateer 2 DARK.CFG -> C:\\GAMES\\%s\\%s' % (short_name, sub.upper()))
+                    finally:
+                        os.unlink(tmp)
             if str(fatFormat).lower() == 'fat32':
                 self._fixFat32FsInfo(vhdPath)
         except Exception as exc:

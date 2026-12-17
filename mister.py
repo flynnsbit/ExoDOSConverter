@@ -101,7 +101,7 @@ def ensure_cwd_is_game_payload(gGator):
     #    OR has a relative cd target that already resolves from game_root.
     # 2) Launches a batch/exe (e.g. call run -> run.bat) that already sits in game_root.
     skip_prefixes = (
-        'imgset', 'call imgtry', 'imgmount', 'mount ', 'subst ', 'ver ',
+        'imgset', 'call imgtry', 'imgmount', 'mount ', 'subst ', 'if exist ', 'ver ',
         'set ', 'path', 'cls', '@jchoice', 'jchoice', 'pause', 'rem ',
         'echo', 'mt32-pi', 'd:', 'c:', 'a:',
     )
@@ -154,6 +154,7 @@ def ensure_cwd_is_game_payload(gGator):
             or s.startswith('imgmount')
             or s.startswith('mount ')
             or s.startswith('subst ')
+            or s.startswith('if exist ')
             or s.startswith('@jchoice')
             or s.startswith('jchoice')
             or s.strip() == ''
@@ -387,7 +388,7 @@ def rewriteHardcodedGameRootPaths(gGator):
         for fn in files:
             low = fn.lower()
             is_bat = low.endswith('.bat')
-            is_cfg_ini = low.endswith(('.cfg', '.ini')) and low != 'dosbox.cfg'
+            is_cfg_ini = low.endswith(('.cfg', '.ini', '.cnf', '.rdf')) and low != 'dosbox.cfg'
             is_install_dat = low == 'install.dat'
             if not (is_bat or is_cfg_ini or is_install_dat):
                 continue
@@ -508,6 +509,30 @@ def rewriteHardcodedGameRootPaths(gGator):
                         out_lines.append('if not exist C:\\EWJ\\NUL md C:\\EWJ\r\n')
                         out_lines.append('copy .\\EWJ\\SOUND.CFG C:\\EWJ >NUL\r\n')
                         changed = True
+
+                    # Shadow of the Comet CD (`D:\SHADOW`) checks hardcoded `C:\INFOGRAM\SHADOW.CD\SHADO_CD.CFG`.
+                    if (
+                        low == 'run.bat'
+                        and s == 'd:'
+                        and 'shadow' in text.lower()
+                        and os.path.isfile(os.path.join(cur_bat_dir, 'INFOGRAM', 'SHADOW.CD', 'SHADO_CD.CFG'))
+                        and 'c:\\infogram' not in text.lower()
+                    ):
+                        out_lines.append('if not exist C:\\INFOGRAM\\NUL md C:\\INFOGRAM\r\n')
+                        out_lines.append('if not exist C:\\INFOGRAM\\SHADOW.CD\\NUL md C:\\INFOGRAM\\SHADOW.CD\r\n')
+                        out_lines.append('copy .\\INFOGRAM\\SHADOW.CD\\*.* C:\\INFOGRAM\\SHADOW.CD >NUL\r\n')
+                        changed = True
+
+                    # Genocide 2 (`G2\GAME.BAT`): Borland 32RTM swapfile (`makeswap` / `DPMI32=SWAPFILE`)
+                    # fails on MS-DOS 7.1 FAT32 with >=16MB RAM; skip swapfile cleanly.
+                    if low == 'game.bat' and (
+                        'makeswap' in s or s.startswith('set dpmi32=') or 'edpmi.swp' in s
+                    ):
+                        new_core = 'REM ' + new_core
+
+                    # Wonderland (`run.bat`): `-disp p` is Plantronics/PCjr; use VGA `-disp v` on AO486/VGA.
+                    if low == 'run.bat' and re.match(r'^game\s+-disp\s+p\b', s):
+                        new_core = re.sub(r'(?i)(-disp\s+)p\b', r'\g<1>v', new_core)
 
                     # Strip DOSBox `loadfix [-NNN]`
                     m_lf = loadfix_re.match(new_core)
@@ -704,6 +729,19 @@ def rewriteHardcodedGameRootPaths(gGator):
                             r'\g<1>ADL.DRV',
                             new_text,
                         )
+                # Genocide 2 (`G2.CNF`): switch ET4000-only mode to universal STANDARD VGA
+                if low == 'g2.cnf' and 'screensystem' in new_text.lower():
+                    new_text = re.sub(
+                        r'(?im)^(\s*ScreenSystem\s*=\s*)ET4000\b',
+                        r'\g<1>STANDARD',
+                        new_text,
+                    )
+                # Flight Unlimited (`FLITE.CFG`): replace `-1` digital SB auto-probe with explicit SB16
+                if low == 'flite.cfg' and 'digi_port' in new_text.lower():
+                    new_text = re.sub(r'(?im)^(\s*digi_port\s+)-1\b', r'\g<1>544', new_text)
+                    new_text = re.sub(r'(?im)^(\s*digi_irq\s+)-1\b', r'\g<1>7', new_text)
+                    new_text = re.sub(r'(?im)^(\s*digi_dma8\s+)-1\b', r'\g<1>1', new_text)
+                    new_text = re.sub(r'(?im)^(\s*digi_dma16\s+)-1\b', r'\g<1>5', new_text)
                 # Miles AIL 3.x DIG.INI / MDI.INI: replace -1 autodetect with explicit SB16 IRQ 7 / DMA 1 / DMA16 5
                 if low in ('dig.ini', 'mdi.ini') and 'miles design audio' in new_text.lower() and '220h' in new_text.lower():
                     new_text = re.sub(r'(?im)^(IRQ\s+)-1\b', r'\g<1>7', new_text)
