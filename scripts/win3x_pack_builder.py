@@ -1,0 +1,1464 @@
+#!/usr/bin/env python3
+"""Build a MiSTer z486 / AO486 eXoWin3x multi-game pack VHD + external CD media.
+
+Architecture:
+- FAT32 MS-DOS 7.1 with 3-byte W3XSTART IO.SYS patch (boots Windows 3.1 WIN /3)
+- Unified C:\\WINDOWS\\ (S3VSND.DRV + VDDS3VSN.386 + SB16 + Win32s + WinG + VFW + QT + merged game DLLs)
+- Bonus VBESVGA.DRV + VDDVBE.386 installed alongside S3 so C:\\SETVIDEO.BAT S3|VBE toggles cleanly
+  (default on VHD is S3 Vision864 fastmmio=on; QEMU sandbox creates C:\\W3X\\USE_VBE.FLG on CoW clone)
+- Pure 8.3 game data in C:\\W3X\\<SHORTDIR>\\ (zero 16-bit Win3.1 LFN issues)
+- MyMenu entries in C:\\GAMES\\<Display Title (Year)>\\ (1_Start.bat, AUTORUN.BAT, README.ANS, README2.ANS)
+- External CD images in <pack_dir>/cd/<shortdir>/ mounted via MiSTer IMGSET (CALL imgtry ide10 D ...)
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import unicodedata
+import zipfile
+from pathlib import Path
+from typing import Any
+
+SCRATCH = Path("/Users/flynnsbit/.gemini/antigravity/brain/a9907b87-91bb-428d-804d-1c1280cfb48a/scratch/exowin3x_work")
+DOS71_BASE = SCRATCH / "dos71_base"
+VBESVGA_DIR = SCRATCH / "vbesvga"
+EXO_ROOT = Path("/Volumes/_eXo/eXoWin3x")
+ZIPS_DIR = EXO_ROOT / "eXo" / "eXoWin3x"
+CONF_ROOT = EXO_ROOT / "eXo" / "eXoWin3x" / "!win3x"
+
+MTOOLS_BIN = Path("/opt/homebrew/bin")
+MFORMAT = str(MTOOLS_BIN / "mformat")
+MCOPY = str(MTOOLS_BIN / "mcopy")
+MMD = str(MTOOLS_BIN / "mmd")
+MATTRIB = str(MTOOLS_BIN / "mattrib")
+
+SKIP_TOP_DIRS = frozenset({"windows", "sb16", "drivers"})
+SKIP_ROOT_FILES = frozenset({
+    "autoexec.bat", "config.sys", "runexit.exe", "choice.exe", "fakeshar.com",
+    "command.com", "io.sys", "msdos.sys", "dosbox.conf",
+})
+MEDIA_EXTS = frozenset({".bin", ".cue", ".iso", ".img", ".ccd", ".sub", ".mds", ".mdf", ".chd"})
+TEXT_REWRITE_EXTS = frozenset({".bat", ".ini", ".cfg", ".win", ".inf", ".txt", ".cnf", ".scr"})
+SYSTEM_PROTECTED_ROOTS = frozenset({
+    "windows", "dos", "drivers", "mymenu", "tmp", "temp", "sb16", "w3x", "games",
+    "qemm", "picomem", "ultrasnd", "utils", "runexit.exe", "fakeshar.com", "command.com",
+})
+
+
+def make_83_dir(name: str, used: set[str]) -> str:
+    clean = re.sub(r"[^A-Za-z0-9]", "", name).upper()[:8]
+    if not clean:
+        clean = "GAME"
+    cand = clean
+    idx = 1
+    while cand in used:
+        sfx = str(idx)
+        cand = clean[: 8 - len(sfx)] + sfx
+        idx += 1
+    used.add(cand)
+    return cand
+
+
+def sanitize_display_dir(title: str, year: str) -> str:
+    s = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode("ascii")
+    for ch in r'\/:*?"<>|':
+        s = s.replace(ch, " -" if ch == ":" else "")
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    if year and f"({year})" not in s:
+        s = f"{s} ({year})"
+    return s[:72].strip(" .")
+
+
+WING_PRECALC_ENTRIES = [
+    "S3VSND.DRV640x480x8(0,12)v3.10.0.61-4126-1.0.0.37=ECHGECHGECHGECHGDDFFDDFFDDFFDDFFZZZZZZZZZZZZZZZZDDFFDDFGDDFFDDFF1F",
+    "S3VSND.DRV800x600x8(0,12)v3.10.0.61-4126-1.0.0.37=ECHGECHGECHGECHGDDFFDDFFDDFFDDFFZZZZZZZZZZZZZZZZDDFFDDFGDDFFDDFF1F",
+    "S3VSND.DRV1024x768x8(0,12)v3.10.0.61-4126-1.0.0.37=ECHGECHGECHGECHGDDFFDDFFDDFFDDFFZZZZZZZZZZZZZZZZDDFFDDFGDDFFDDFF1F",
+    "S3VSND.DRV640x480x16(0,12)v3.10.0.61-4126-1.0.0.37=ECHGECHGECHGECHGDDFFDDFFDDFFDDFFZZZZZZZZZZZZZZZZDDFFDDFGDDFFDDFF1F",
+    "S3VSND.DRV640x480x32(12,12)v3.10.0.61-4126-1.0.0.37N=ZZIHZZIHZZIHZZIHZZGGZZGGZZGGZZGGZZZZZZZZZZZZZZZZZZIGZZIHZZGHZZGH0U",
+    "VBESVGA.DRV640x480x8(0,12)v0.99.5.0-5D92-1.0.0.37=ECHGHGHGHGHGHGHGDDFFFFFFFFFFFFFFZZZZZZZZZZZZZZZZDDFFFFFFFFFFFFFF1H",
+    "VBESVGA.DRV800x600x8(0,12)v0.99.5.0-5D92-1.0.0.37=ECHGHGHGHGHGHGHGDDFFFFFFFFFFFFFFZZZZZZZZZZZZZZZZDDFFFFFFFFFFFFFF1H",
+    "VBESVGA.DRV1024x768x8(0,12)v0.99.5.0-5D92-1.0.0.37=ECHGHGHGHGHGHGHGDDFFFFFFFFFFFFFFZZZZZZZZZZZZZZZZDDFFFFFFFFFFFFFF1H",
+    "VBESVGA.DRV640x480x16(0,12)v0.99.5.0-5D92-1.0.0.37=ECHGHGHGHGHGHGHGDDFFFFFFFFFFFFFFZZZZZZZZZZZZZZZZDDFFFFFFFFFFFFFF1H",
+    "VBESVGA.DRV640x480x24(6,12)v0.99.5.0-5D92-1.0.0.37N=ZZIHZZIHZZIHZZIHZZGGZZGGZZGGZZGGZZZZZZZZZZZZZZZZZZIGZZIHZZGHZZGH0U",
+    "VBESVGA.DRV800x600x24(6,12)v0.99.5.0-5D92-1.0.0.37N=ZZIHZZIHZZIHZZIHZZGGZZGGZZGGZZGGZZZZZZZZZZZZZZZZZZIGZZIHZZGHZZGH0U",
+    "VBESVGA.DRV1024x768x24(6,12)v0.99.5.0-5D92-1.0.0.37N=ZZIHZZIHZZIHZZIHZZGGZZGGZZGGZZGGZZZZZZZZZZZZZZZZZZIGZZIHZZGHZZGH0U",
+]
+
+
+def ensure_wing_profiles(win_ini_text: str) -> str:
+    """Inject pre-computed WinG blitter profiles for both S3VSND.DRV and VBESVGA.DRV so WinG never stalls."""
+    lines = win_ini_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    in_wing = False
+    found_wing = False
+    existing_keys: set[str] = set()
+
+    def flush_missing() -> None:
+        for entry in WING_PRECALC_ENTRIES:
+            k = entry.split("=", 1)[0].lower()
+            if k not in existing_keys:
+                out.append(entry)
+                existing_keys.add(k)
+
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if in_wing:
+                flush_missing()
+                in_wing = False
+            if s.lower() == "[wing]":
+                in_wing = True
+                found_wing = True
+            out.append(ln)
+            continue
+        if in_wing and "=" in s:
+            k = s.split("=", 1)[0].strip().lower()
+            # Drop stale incomplete `=1` markers or old guessed VBESVGA entries
+            if s.split("=", 1)[1].strip() == "1" or k.startswith("vbesvga.drv"):
+                continue
+            existing_keys.add(k)
+        out.append(ln)
+    if in_wing:
+        flush_missing()
+    elif not found_wing:
+        out.append("")
+        out.append("[WinG]")
+        out.extend(WING_PRECALC_ENTRIES)
+    return "\r\n".join(out) + "\r\n"
+
+
+def parse_imgmount_discs(autoexec: str) -> list[str]:
+    """Return list of disc image relative paths (under zip's root dir) from imgmount d lines."""
+    discs: list[str] = []
+    for raw in autoexec.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.lower().startswith("rem "):
+            continue
+        if re.match(r"^imgmount\s+d\b", line, re.I):
+            # Remove -t cdrom / -t iso / -fs iso flags and extract quoted or bare paths
+            m = re.match(r"^imgmount\s+d\s+(.*)$", line, re.I)
+            if not m:
+                continue
+            rest = m.group(1)
+            # Strip trailing flags like -t cdrom -fs iso
+            rest = re.sub(r"\s+-(t|fs|ide|size)\s+\S+", "", rest, flags=re.I)
+            try:
+                toks = shlex.split(rest, posix=False)
+            except ValueError:
+                toks = rest.split()
+            for tok in toks:
+                tok = tok.strip('"').strip("'").replace("\\", "/")
+                if not tok or tok.startswith("-"):
+                    continue
+                # Strip leading ./eXoWin3x/<shortdir>/
+                parts = [p for p in tok.split("/") if p and p != "."]
+                if len(parts) >= 3 and parts[0].lower() == "exowin3x":
+                    rel = "/".join(parts[2:])
+                elif len(parts) >= 2:
+                    rel = "/".join(parts[-2:])
+                else:
+                    rel = parts[-1]
+                if rel not in discs:
+                    discs.append(rel)
+    return discs
+
+
+def fix_cue_file(cue_path: Path, folder: Path) -> None:
+    """Fix FILE "..." references in a .cue so case and basename match extracted files."""
+    if not cue_path.exists():
+        return
+    files_by_lower = {p.name.lower(): p.name for p in folder.iterdir() if p.is_file()}
+    txt = cue_path.read_text(encoding="latin1", errors="ignore")
+    def repl(m):
+        orig = m.group(1).replace("\\", "/")
+        base = orig.split("/")[-1]
+        real = files_by_lower.get(base.lower())
+        if not real:
+            # fallback: if single .bin/.img in folder, point to it
+            bins = [p.name for p in folder.iterdir() if p.suffix.lower() in (".bin", ".img", ".iso")]
+            real = bins[0] if len(bins) == 1 else base
+        return f'FILE "{real}"'
+    new_txt = re.sub(r'FILE\s+"([^"]+)"', repl, txt, flags=re.I)
+    new_txt = re.sub(r'FILE\s+([^\s"]+)', lambda m: f'FILE "{files_by_lower.get(m.group(1).split(chr(92))[-1].split("/")[-1].lower(), m.group(1))}"', new_txt, flags=re.I)
+    cue_path.write_bytes(new_txt.replace("\r\n", "\n").replace("\n", "\r\n").encode("latin1", errors="replace"))
+
+
+def rewrite_ini_and_paths(text: str, short83: str, game_top_dirs: set[str]) -> str:
+    """Rewrite C:\\<topdir> references to C:\\W3X\\<short83>\\<topdir>."""
+    if not game_top_dirs:
+        return text
+    # Sort longest first
+    alts = "|".join(re.escape(d) for d in sorted(game_top_dirs, key=len, reverse=True))
+    # Match C:\<dir> followed by \, space, quote, semicolon, comma, =, EOL, or end
+    pat = re.compile(rf'(?i)(?<![A-Za-z0-9_])C:\\({alts})(?=[\\/\s"\';,=\r\n]|$)')
+    return pat.sub(rf'C:\\W3X\\{short83}\\\1', text)
+
+
+def patch_system_ini(raw_text: str, mode: str) -> str:
+    """Produce a clean SYSTEM.INI for either 's3' (MiSTer S3 Vision864) or 'vbe' (QEMU VBESVGA)."""
+    lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    # Preserve original game resolution and color depth (e.g. The Dark Eye requires 16-bit 64K colors!)
+    orig_width, orig_height, orig_depth = 640, 480, 8
+    m_cf = re.search(r"(?im)^\s*color-format\s*=\s*(\d+)", raw_text)
+    if m_cf:
+        cf = int(m_cf.group(1))
+        if cf >= 24:
+            orig_depth = 24
+        elif cf >= 15:
+            orig_depth = 16
+    m_ss = re.search(r"(?im)^\s*screen-size\s*=\s*(\d+)", raw_text)
+    if m_ss:
+        ss = int(m_ss.group(1))
+        if ss >= 1024:
+            orig_width, orig_height = 1024, 768
+        elif ss >= 800:
+            orig_width, orig_height = 800, 600
+    out: list[str] = []
+    sec = ""
+    seen_display_sec = False
+    seen_vbe_sec = False
+    seen_386_disp = False
+    seen_boot_disp = False
+    seen_boot_386grab = False
+    seen_386_emm = False
+    seen_386_maxphys = False
+    seen_386_paging = False
+
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("[") and s.endswith("]"):
+            # Before leaving [boot] or [386Enh], inject missing required keys
+            if sec == "boot":
+                if not seen_boot_disp:
+                    out.append("display.drv=S3VSND.DRV" if mode == "s3" else "display.drv=VBESVGA.DRV")
+                    seen_boot_disp = True
+                if mode == "vbe" and not seen_boot_386grab:
+                    out.append("386grabber=VBEVMDIB.3GR")
+                    seen_boot_386grab = True
+            elif sec == "386enh":
+                if not seen_386_disp:
+                    out.append("display=VDDS3VSN.386" if mode == "s3" else "display=VDDVBE.386")
+                    seen_386_disp = True
+                if not seen_386_emm:
+                    out.append("EMMExclude=C000-CFFF")
+                    seen_386_emm = True
+                if not seen_386_maxphys:
+                    out.append("MaxPhysPage=4000")
+                    seen_386_maxphys = True
+                if not seen_386_paging:
+                    out.append("Paging=On")
+                    out.append("PagingDrive=C:")
+                    seen_386_paging = True
+            sec = s[1:-1].strip().lower()
+            if sec == "display":
+                seen_display_sec = True
+                if mode == "vbe":
+                    # skip old S3 [DISPLAY] section contents in VBE mode
+                    continue
+            elif sec == "vbesvga.drv":
+                seen_vbe_sec = True
+            out.append(s)
+            continue
+
+        if sec == "display" and mode == "vbe":
+            continue
+
+        low = s.lower()
+        if sec == "boot":
+            if low.startswith("display.drv="):
+                out.append("display.drv=S3VSND.DRV" if mode == "s3" else "display.drv=VBESVGA.DRV")
+                seen_boot_disp = True
+                continue
+            if low.startswith("386grabber=") and mode == "vbe":
+                out.append("386grabber=VBEVMDIB.3GR")
+                seen_boot_386grab = True
+                continue
+            if low.startswith("mouse.drv="):
+                out.append("mouse.drv=mouse.drv")
+                continue
+        elif sec == "386enh":
+            if low.startswith("display="):
+                out.append("display=VDDS3VSN.386" if mode == "s3" else "display=VDDVBE.386")
+                seen_386_disp = True
+                continue
+            if low.startswith("emmexclude="):
+                seen_386_emm = True
+            elif low.startswith("maxphyspage="):
+                out.append("MaxPhysPage=4000")
+                seen_386_maxphys = True
+                continue
+            elif low.startswith("paging="):
+                out.append("Paging=On")
+                out.append("PagingDrive=C:")
+                seen_386_paging = True
+                continue
+            elif low.startswith("pagingdrive="):
+                continue
+            # Drop DOSBox-specific or problematic 32-bit disk access VxDs on MS-DOS 7.1 FAT32
+            if low.startswith(("32bitdiskaccess=", "32bitfileaccess=")):
+                out.append(low.split("=")[0] + "=Off")
+                continue
+            if "wdctrl" in low or "vfat.386" in low:
+                continue
+        elif sec == "drivers":
+            # Strip external intelligent-mode Roland MPU-401 driver (pops up modal hardware error
+            # when no external intelligent MPU-401 card answers IRQ 2/9; SB16FM + SB16SND stay active)
+            if "rdmpu401.drv" in low or "=mpu401.drv" in low:
+                continue
+        out.append(ln)
+
+    if mode == "s3" and not seen_display_sec:
+        out.extend([
+            "",
+            "[DISPLAY]",
+            "dac-type=nbt",
+            "polygon-support=on",
+            "ellipse-support=on",
+            "scache=on",
+            "fastmmio=on",
+            "screen-size=640",
+            "color-format=8",
+        ])
+    elif mode == "vbe" and not seen_vbe_sec:
+        out.extend([
+            "",
+            "[vbesvga.drv]",
+            f"Width={orig_width}",
+            f"Height={orig_height}",
+            f"Depth={orig_depth}",
+        ])
+    return "\r\n".join(out) + "\r\n"
+
+
+def _resolve_win_exe_arg(args: str, cwd: Path, game_root: Path, short83: str, on_cd: bool = False) -> tuple[str, str]:
+    """Resolve Win3.1 exe args while preserving relative names in CWD so WIN /3 RUNEXIT keeps DOS CWD!
+
+    Returns (resolved_args, optional_pre_cd_cmd).
+    """
+    parts = args.strip().split(None, 1)
+    if not parts:
+        return args, ""
+    tok = parts[0]
+    rest = (" " + parts[1]) if len(parts) > 1 else ""
+    # Sierra AUTORUN.EXE wrapper spawns CD:<ProgramEXE> and exits immediately, causing RUNEXIT to close Win3.1!
+    if tok.lower() in ("autorun", "autorun.exe") and cwd.is_dir():
+        for p in cwd.iterdir():
+            if p.is_file() and p.name.lower() == "autorun.inf":
+                inf = p.read_text(encoding="latin1", errors="ignore")
+                m_exe = re.search(r"(?im)^ProgramEXE\s*=\s*(?:CD:)?(\S+)", inf)
+                m_dir = re.search(r"(?im)^ProgramInstallDir\s*=\s*(\S+)", inf)
+                if m_exe:
+                    exe_nm = m_exe.group(1).strip()
+                    if m_dir:
+                        dsub = m_dir.group(1).strip()
+                        return f"D:\\{dsub}\\{exe_nm}{rest}", f"D:\r\nCD \\{dsub}"
+                    return f"D:\\{exe_nm}{rest}", "D:"
+    # Relative .\sub\app.exe -> strip leading .\ and resolve against cwd (or game_root if cwd didn't exist)
+    if tok.startswith(".\\") or tok.startswith("./"):
+        rel_sub = tok[2:].replace("/", "\\")
+        base_dir = cwd if cwd.is_dir() else game_root
+        try:
+            cwd_rel = base_dir.relative_to(game_root).as_posix().replace("/", "\\")
+        except ValueError:
+            cwd_rel = ""
+        full_rel = f"{cwd_rel}\\{rel_sub}" if cwd_rel and cwd_rel != "." else rel_sub
+        # If target lives in a subdir, CD into its parent so CWD matches!
+        target_p = game_root / full_rel.replace("\\", "/")
+        if not target_p.exists():
+            # Try matching .exe case-insensitively
+            parent_p = target_p.parent
+            if parent_p.is_dir():
+                for ch in parent_p.iterdir():
+                    if ch.is_file() and ch.name.lower() in (target_p.name.lower(), target_p.name.lower() + ".exe"):
+                        target_p = ch
+                        break
+        if target_p.exists():
+            par_rel = target_p.parent.relative_to(game_root).as_posix().replace("/", "\\")
+            pre_cd = f"CD \\W3X\\{short83}\\{par_rel}" if par_rel and par_rel != "." else f"CD \\W3X\\{short83}"
+            return f"{target_p.name}{rest}", pre_cd
+        return f"C:\\W3X\\{short83}\\{full_rel}{rest}", ""
+    if "\\" in tok or ":" in tok or "/" in tok:
+        return args, ""
+    if on_cd:
+        # Keep bare exe name (D:\ or D:\subdir is already CWD and on PATH)
+        return f"{tok}{rest}", ""
+    # If exe exists in cur_cwd, keep its BARE filename so Windows preserves cur_cwd!
+    for cand_name in (tok, tok + ".exe", tok + ".com"):
+        for p in (cwd.iterdir() if cwd.is_dir() else []):
+            if p.is_file() and p.name.lower() == cand_name.lower():
+                return f"{p.name}{rest}", ""
+    return args, ""
+
+
+# Direct launchers for bare-WIN.COM games (which otherwise open an empty Program Manager)
+BARE_WIN_DIRECT_OVERRIDES: dict[str, list[str]] = {
+    "CREATURS": [
+        "CD \\W3X\\CREATURS\\CREATURE",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT LAUNCHER",
+    ],
+    "KQ5WIN": [
+        "D:",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT D:\\SCIKQ5.EXE C:\\W3X\\KQ5WIN\\SIERRA\\KQ5\\WIN\\WINRES.CFG",
+    ],
+    "KQ73X": [
+        "C:",
+        "CD \\W3X\\KQ73X\\SIERRA\\KQ7",
+        "C:\\WINDOWS\\WIN.COM /3 D:\\SIERRAW.EXE -o C:\\W3X\\KQ73X\\SIERRA\\KQ7\\RESOURCE.WIN",
+    ],
+    "SQ63X": [
+        "C:",
+        "CD \\W3X\\SQ63X\\SIERRA\\SQ6",
+        "C:\\WINDOWS\\WIN.COM /3 D:\\SIERRAW.EXE -o C:\\W3X\\SQ63X\\SIERRA\\SQ6\\RESOURCE.WIN",
+    ],
+    "DTWB": [
+        "C:",
+        "CD \\W3X\\DTWB\\TDTWB",
+        "C:\\WINDOWS\\WIN.COM /3 TDTWB.EXE TDTWB1.MPL",
+    ],
+    "DISJB3X": [
+        "C:",
+        "CD \\W3X\\DISJB3X\\GAMES\\JUNGBOOK",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT JUNGLEW",
+    ],
+    "MSARC": [
+        "ECHO Microsoft Arcade - Select Game:",
+        "ECHO   1) Asteroids   2) Battlezone   3) Centipede   4) Missile Command   5) Tempest",
+        "CHOICE /C:12345 /N /T:1,5 Choose [1-5]: ",
+        "CD \\W3X\\MSARC\\ARCADE",
+        "IF ERRORLEVEL 5 GOTO MS5",
+        "IF ERRORLEVEL 4 GOTO MS4",
+        "IF ERRORLEVEL 3 GOTO MS3",
+        "IF ERRORLEVEL 2 GOTO MS2",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT ASTEROID",
+        "GOTO MSDONE",
+        ":MS2",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT BZ",
+        "GOTO MSDONE",
+        ":MS3",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT CP",
+        "GOTO MSDONE",
+        ":MS4",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT MC",
+        "GOTO MSDONE",
+        ":MS5",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT TEMPEST",
+        ":MSDONE",
+    ],
+    "2600P2": [
+        "ECHO Activision's Atari 2600 Action Pack 2 - Select Game:",
+        "ECHO   1) River Raid II  2) Enduro  3) Keystone Kapers  4) Atlantis  5) Megamania",
+        "CHOICE /C:12345 /N /T:1,5 Choose [1-5]: ",
+        "CD \\W3X\\2600P2\\ACTPACK2",
+        "IF ERRORLEVEL 5 GOTO A5",
+        "IF ERRORLEVEL 4 GOTO A4",
+        "IF ERRORLEVEL 3 GOTO A3",
+        "IF ERRORLEVEL 2 GOTO A2",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT RIVRAID2",
+        "GOTO ADONE",
+        ":A2",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT ENDURO",
+        "GOTO ADONE",
+        ":A3",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT KEYSTONE",
+        "GOTO ADONE",
+        ":A4",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT ATLANTIS",
+        "GOTO ADONE",
+        ":A5",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT MEGAMAN",
+        ":ADONE",
+    ],
+}
+
+
+def convert_dosbox_autoexec_to_bat(
+    autoexec: str,
+    short83: str,
+    game_dir: Path,
+    cd_rel_paths: list[str],
+    game_top_dirs: set[str],
+) -> tuple[str, str]:
+    """Generate 1_Start.bat (interactive/full) and _AUTO.BAT (direct game launch helper)."""
+    lines: list[str] = [
+        "@ECHO OFF",
+        "C:",
+    ]
+    # Unload DOSLFNM before WIN /3 (prevents LFN TSR interference with 386 Enhanced Mode)
+    lines.append("IF EXIST C:\\MYMENU\\UTILS\\DOSLFNM.COM C:\\MYMENU\\UTILS\\DOSLFNM.COM /u >NUL")
+
+    # Mount CD-ROM via MiSTer IMGSET if game uses a CD
+    if cd_rel_paths:
+        disc1 = cd_rel_paths[0]
+        lines.append(f'CALL imgtry ide10 D "/cd/{short83.lower()}/{disc1}"')
+        if len(cd_rel_paths) > 1:
+            lines.append(f"ECHO Note: {len(cd_rel_paths)} CDs available in /cd/{short83.lower()}/ (swap via OSD IDE 1:0 when prompted).")
+
+    # Apply per-game Windows INI snapshot + active display driver (S3 default, VBE if USE_VBE.FLG)
+    # CRITICAL: MS-DOS 7.1 `COPY /Y src\*.INI C:\WINDOWS` MUST NOT have a trailing backslash on C:\WINDOWS!
+    lines.append(f"COPY /Y C:\\W3X\\{short83}\\_WININI\\*.INI C:\\WINDOWS >NUL")
+    lines.append(f"IF EXIST C:\\W3X\\USE_VBE.FLG COPY /Y C:\\W3X\\{short83}\\_WININI\\SYS_VBE.INI C:\\WINDOWS\\SYSTEM.INI >NUL")
+    lines.append(f"IF NOT EXIST C:\\W3X\\USE_VBE.FLG COPY /Y C:\\W3X\\{short83}\\_WININI\\SYS_S3.INI C:\\WINDOWS\\SYSTEM.INI >NUL")
+    # Mac/PC hybrid CDs have ISO9660 Associated Files (FLAGS&4) that SHSUCDX misreads; use Microsoft MSCDEX.EXE
+    if short83 in ("YDKJ2", "YDKJ3", "AWEMM", "DTWB"):
+        lines.append("IF EXIST C:\\DRIVERS\\SHSUCDX.COM C:\\DRIVERS\\SHSUCDX.COM /u >NUL")
+        lines.append("IF EXIST C:\\DOS\\MSCDEX.EXE C:\\DOS\\MSCDEX.EXE /D:IDE-CD /L:D >NUL")
+
+    # Move into game root
+    lines.append(f"CD \\W3X\\{short83}")
+
+    # Parse [autoexec] commands (also detect folder-as-CD `mount d` and floppy `mount a`)
+    mount_d_rel = ""
+    mount_a_rel = ""
+    for raw in autoexec.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        m_md = re.match(r"^mount\s+d\s+([^\s]+)", s, re.I)
+        if m_md and not cd_rel_paths:
+            tok = m_md.group(1).strip('"').strip("'").replace("\\", "/")
+            parts = [p for p in tok.split("/") if p and p != "."]
+            if len(parts) >= 3 and parts[0].lower() == "exowin3x":
+                mount_d_rel = "\\".join(parts[2:])
+            elif parts:
+                mount_d_rel = parts[-1]
+        m_ma = re.match(r"^mount\s+a\s+([^\s]+)", s, re.I)
+        if m_ma:
+            tok = m_ma.group(1).strip('"').strip("'").replace("\\", "/")
+            parts = [p for p in tok.split("/") if p and p != "."]
+            if len(parts) >= 3 and parts[0].lower() == "exowin3x":
+                mount_a_rel = "\\".join(parts[2:])
+            elif parts:
+                mount_a_rel = parts[-1]
+
+    if mount_d_rel:
+        lines.append("IF EXIST C:\\DRIVERS\\SHSUCDX.COM C:\\DRIVERS\\SHSUCDX.COM /u >NUL")
+        lines.append(f"IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE D: C:\\W3X\\{short83}\\{mount_d_rel}")
+    if mount_a_rel:
+        lines.append(f"IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE A: C:\\W3X\\{short83}\\{mount_a_rel}")
+
+    extra_path_dirs: list[str] = []
+    cmd_lines: list[str] = []
+    cur_cwd = game_dir
+    on_cd = False
+    if short83 in BARE_WIN_DIRECT_OVERRIDES:
+        cmd_lines.extend(BARE_WIN_DIRECT_OVERRIDES[short83])
+        if any(x.strip().upper() == "D:" for x in cmd_lines):
+            on_cd = True
+    else:
+        for raw in autoexec.splitlines():
+            s = raw.strip()
+            if not s or s.lower() == "[autoexec]" or s.startswith("#"):
+                continue
+            low = s.lower().lstrip("@").strip()
+            if low.startswith(("mount ", "imgmount ", "exit", "c:", "cls", "keyb ", "mixer ", "ver ", "cycles ", "aspect ")):
+                continue
+            if low.startswith("path=") or low.startswith("path ") or low.startswith("set path="):
+                rhs = re.sub(r"^(?:set\s+)?path[=\s]+", "", low, flags=re.I)
+                for p in rhs.split(";"):
+                    p = p.strip().rstrip("\\")
+                    if not p or p in ("c:", "z:", "c:\\windows", "c:\\dos"):
+                        continue
+                    p_rew = rewrite_ini_and_paths(p, short83, game_top_dirs)
+                    if p_rew not in extra_path_dirs:
+                        extra_path_dirs.append(p_rew)
+                continue
+            s_clean = s.lstrip("@").strip()
+            if s_clean.lower() == "d:":
+                on_cd = True
+                cmd_lines.append("D:")
+                if "D:\\" not in extra_path_dirs:
+                    extra_path_dirs.append("D:\\")
+                continue
+            m_cd = re.match(r"^cd\s+(.+)$", s_clean, re.I)
+            if m_cd:
+                sub = m_cd.group(1).strip().strip('"').replace("\\", "/")
+                if on_cd:
+                    # Skip bogus eXoWin3x shortdir CDs on D: (e.g. `cd Cosmolog`, `cd Burn-Cyc`) that don't exist on the CD
+                    if sub.lower() in (short83.lower(), "cosmolog", "burn-cyc"):
+                        continue
+                    cmd_lines.append(s_clean)
+                    extra_path_dirs.append("D:\\" + sub.replace("/", "\\"))
+                    continue
+                if sub == "..":
+                    if cur_cwd != game_dir:
+                        cur_cwd = cur_cwd.parent
+                    cmd_lines.append(s_clean)
+                    continue
+                # Case-insensitive directory step on C:\W3X\<short83>
+                cand = cur_cwd
+                ok_all = True
+                for seg in sub.strip("/").split("/"):
+                    if not seg or seg == ".":
+                        continue
+                    nxt = None
+                    if cand.is_dir():
+                        for ch in cand.iterdir():
+                            if ch.is_dir() and ch.name.lower() == seg.lower():
+                                nxt = ch
+                                break
+                    if nxt is None:
+                        ok_all = False
+                        break
+                    cand = nxt
+                if ok_all:
+                    cur_cwd = cand
+                    cmd_lines.append(s_clean)
+                continue
+            if re.match(r"^win(\.com)?\s+", s_clean, re.I):
+                args = re.sub(r"^win(\.com)?\s+", "", s_clean, flags=re.I)
+                args = rewrite_ini_and_paths(args, short83, game_top_dirs)
+                m_re = re.match(r"^runexit(\.exe)?\s+(.*)$", args, re.I)
+                if m_re:
+                    exe_args, pre_cd = _resolve_win_exe_arg(m_re.group(2), cur_cwd, game_dir, short83, on_cd=on_cd)
+                    if pre_cd:
+                        cmd_lines.extend(pre_cd.split("\r\n"))
+                    cmd_lines.append(f"C:\\WINDOWS\\WIN.COM /3 RUNEXIT {exe_args}")
+                else:
+                    exe_args, pre_cd = _resolve_win_exe_arg(args, cur_cwd, game_dir, short83, on_cd=on_cd)
+                    if pre_cd:
+                        cmd_lines.extend(pre_cd.split("\r\n"))
+                    cmd_lines.append(f"C:\\WINDOWS\\WIN.COM /3 {exe_args}")
+            elif re.match(r"^win(\.com)?$", s_clean, re.I):
+                cmd_lines.append("C:\\WINDOWS\\WIN.COM /3")
+            else:
+                s_rew = rewrite_ini_and_paths(s_clean, short83, game_top_dirs)
+                cmd_lines.append(s_rew)
+
+    # Always include current game subdir & cd subdir on PATH so 16-bit Win3.1 finds DLLs/EXEs
+    for sub in game_top_dirs:
+        p_sub = f"C:\\W3X\\{short83}\\{sub}"
+        if p_sub.lower() not in [x.lower() for x in extra_path_dirs]:
+            extra_path_dirs.append(p_sub)
+    if on_cd and "D:\\" not in extra_path_dirs:
+        extra_path_dirs.insert(0, "D:\\")
+    base_path = f"C:\\;C:\\WINDOWS;C:\\DOS;C:\\DRIVERS;C:\\DRIVERS\\HW;C:\\W3X\\{short83}"
+    if extra_path_dirs:
+        base_path += ";" + ";".join(extra_path_dirs[:5])
+    lines.append(f"SET PATH={base_path}")
+    lines.append("SET TEMP=C:\\TMP")
+    lines.append("SET TMP=C:\\TMP")
+    lines.extend(cmd_lines)
+    # Restore SUBST / SHSUCDX / PATH / DOSLFNM after Windows exits back to MyMenu
+    if mount_a_rel:
+        lines.append("IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE A: /D >NUL")
+    if mount_d_rel:
+        lines.append("IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE D: /D >NUL")
+        lines.append("IF EXIST C:\\DRIVERS\\SHSUCDX.COM C:\\DRIVERS\\SHSUCDX.COM /D:IDE-CD /L:D /V /C >NUL")
+    lines.append("SET PATH=C:\\;C:\\WINDOWS;C:\\DOS;C:\\DRIVERS;C:\\DRIVERS\\HW;C:\\MYMENU;C:\\MYMENU\\UTILS")
+    lines.append("IF EXIST C:\\MYMENU\\UTILS\\DOSLFNM.COM LOADHIGH C:\\MYMENU\\UTILS\\DOSLFNM.COM >NUL")
+    lines.append("C:")
+    return "\r\n".join(lines) + "\r\n", "\n".join(cmd_lines)
+
+
+def patch_game_run_bats(game_dir: Path, short83: str, game_top_dirs: set[str]) -> None:
+    """Patch run.bat and other .bat/.ini/.win/.cfg inside C:\\W3X\\<short83>\\."""
+    for p in game_dir.rglob("*"):
+        if not p.is_file():
+            continue
+        ext = p.suffix.lower()
+        if ext not in TEXT_REWRITE_EXTS or p.stat().st_size > 2 * 1024 * 1024:
+            continue
+        if p.name.upper() == "START.BAT":
+            continue
+        raw = p.read_bytes()
+        if b"\x00" in raw[:512]:
+            continue
+        txt = raw.decode("latin1", errors="ignore")
+        new_txt = rewrite_ini_and_paths(txt, short83, game_top_dirs)
+        if ext == ".bat":
+            fixed_lines = []
+            cur_cwd = p.parent
+            for ln in new_txt.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                s = ln.strip()
+                m_cd = re.match(r"^@?cd\s+(.+)$", s, re.I)
+                if m_cd:
+                    sub = m_cd.group(1).strip().strip('"').replace("\\", "/")
+                    if sub == "..":
+                        if cur_cwd != game_dir:
+                            cur_cwd = cur_cwd.parent
+                    elif not sub.startswith("/"):
+                        cand = cur_cwd
+                        for seg in sub.split("/"):
+                            if not seg or seg == ".":
+                                continue
+                            nxt = None
+                            if cand.is_dir():
+                                for ch in cand.iterdir():
+                                    if ch.is_dir() and ch.name.lower() == seg.lower():
+                                        nxt = ch
+                                        break
+                            cand = nxt if nxt else (cand / seg)
+                        cur_cwd = cand
+                m = re.match(r"^(@?)(?:c:\\windows\\)?win(\.com)?\s+(?:/3\s+)?(.*)$", s, re.I)
+                if m:
+                    args = m.group(3)
+                    m_re = re.match(r"^(?:c:\\)?runexit(\.exe)?\s+(.*)$", args, re.I)
+                    if m_re:
+                        exe_args, pre_cd = _resolve_win_exe_arg(m_re.group(2), cur_cwd, game_dir, short83)
+                        if pre_cd:
+                            fixed_lines.extend(pre_cd.split("\r\n"))
+                        fixed_lines.append(f"{m.group(1)}C:\\WINDOWS\\WIN.COM /3 RUNEXIT {exe_args}")
+                    else:
+                        exe_args, pre_cd = _resolve_win_exe_arg(args, cur_cwd, game_dir, short83)
+                        if pre_cd:
+                            fixed_lines.extend(pre_cd.split("\r\n"))
+                        fixed_lines.append(f"{m.group(1)}C:\\WINDOWS\\WIN.COM /3 {exe_args}")
+                elif re.match(r"^@?win(\.com)?$", s, re.I):
+                    fixed_lines.append("C:\\WINDOWS\\WIN.COM /3")
+                else:
+                    # Fix DOSBox `if errorlevel = N` (invalid in real MS-DOS COMMAND.COM!!)
+                    ln2 = re.sub(r"(?i)\bif\s+errorlevel\s*=\s*(\d+)", r"if errorlevel \1", ln)
+                    fixed_lines.append(ln2)
+            new_txt = "\r\n".join(fixed_lines) + "\r\n"
+        if new_txt != txt:
+            p.write_bytes(new_txt.encode("latin1", errors="replace"))
+
+
+def fix_fat32_fsinfo(vhd_path: Path, part_offset: int = 1048576) -> None:
+    with open(vhd_path, "r+b") as f:
+        f.seek(part_offset)
+        bpb = f.read(512)
+        if len(bpb) < 512 or bpb[82:87] != b"FAT32":
+            return
+        bps = struct.unpack_from("<H", bpb, 11)[0]
+        spc = bpb[13]
+        rsvd = struct.unpack_from("<H", bpb, 14)[0]
+        num_fats = bpb[16]
+        tot_sec = struct.unpack_from("<I", bpb, 32)[0]
+        fat_sz = struct.unpack_from("<I", bpb, 36)[0]
+        fsinfo_sec = struct.unpack_from("<H", bpb, 48)[0]
+        bk_boot = struct.unpack_from("<H", bpb, 50)[0]
+        count_clusters = (tot_sec - (rsvd + num_fats * fat_sz)) // spc
+        f.seek(part_offset + rsvd * bps)
+        fat = f.read(fat_sz * bps)
+        total_entries = min(count_clusters + 2, len(fat) // 4)
+        free_cnt = 0
+        nxt_free = 0xFFFFFFFF
+        words = memoryview(fat).cast("I")
+        for clus in range(2, total_entries):
+            if (words[clus] & 0x0FFFFFFF) == 0:
+                free_cnt += 1
+                if nxt_free == 0xFFFFFFFF:
+                    nxt_free = clus
+        for sec in (fsinfo_sec, bk_boot + fsinfo_sec if bk_boot else 0):
+            if sec == 0:
+                continue
+            off = part_offset + sec * bps
+            f.seek(off)
+            fsi = bytearray(f.read(512))
+            if (
+                len(fsi) == 512
+                and struct.unpack_from("<I", fsi, 0)[0] == 0x41615252
+                and struct.unpack_from("<I", fsi, 484)[0] == 0x61417272
+            ):
+                struct.pack_into("<I", fsi, 488, free_cnt)
+                struct.pack_into("<I", fsi, 492, nxt_free)
+                f.seek(off)
+                f.write(fsi)
+
+
+def make_vhd_footer(size_bytes: int) -> bytes:
+    """Create a valid 512-byte Connectix/Microsoft fixed-VHD footer."""
+    total_sectors = size_bytes // 512
+    # Standard CHS calculation per VHD spec
+    if total_sectors > 65535 * 16 * 255:
+        total_sectors = 65535 * 16 * 255
+    if total_sectors >= 65535 * 16 * 63:
+        spt = 255
+        heads = 16
+        cyl_times_heads = total_sectors // spt
+    else:
+        spt = 17
+        cyl_times_heads = total_sectors // spt
+        heads = (cyl_times_heads + 1023) // 1024
+        if heads < 4:
+            heads = 4
+        if cyl_times_heads >= heads * 1024 or heads > 16:
+            spt = 31
+            heads = 16
+            cyl_times_heads = total_sectors // spt
+        if cyl_times_heads >= heads * 1024:
+            spt = 63
+            heads = 16
+            cyl_times_heads = total_sectors // spt
+    cyls = min(65535, cyl_times_heads // heads)
+
+    ftr = bytearray(512)
+    ftr[0:8] = b"conectix"
+    struct.pack_into(">I", ftr, 8, 2)           # features
+    struct.pack_into(">I", ftr, 12, 0x00010000) # version 1.0
+    struct.pack_into(">Q", ftr, 16, 0xFFFFFFFFFFFFFFFF)  # fixed disk
+    struct.pack_into(">I", ftr, 24, 0)          # timestamp
+    ftr[28:32] = b"vpc "
+    struct.pack_into(">I", ftr, 32, 0x00050000)
+    ftr[36:40] = b"Wi2k"
+    struct.pack_into(">Q", ftr, 40, size_bytes)
+    struct.pack_into(">Q", ftr, 48, size_bytes)
+    struct.pack_into(">HBB", ftr, 56, cyls, heads, spt)
+    struct.pack_into(">I", ftr, 60, 2)          # disk type: Fixed
+    ftr[68:84] = hashlib.md5(f"exowin3x-{size_bytes}".encode()).digest()
+    csum = (~sum(ftr)) & 0xFFFFFFFF
+    struct.pack_into(">I", ftr, 64, csum)
+    return bytes(ftr)
+
+
+def create_fat32_vhd(vhd_path: Path, size_mb: int, stage_root: Path, label: str = "EXOWIN3X") -> None:
+    part_offset = 1048576  # 1 MiB (sector 2048)
+    raw_size = size_mb * 1024 * 1024
+    part_sectors = (raw_size - part_offset) // 512
+
+    if vhd_path.exists():
+        vhd_path.unlink()
+    with open(vhd_path, "wb") as f:
+        f.truncate(raw_size)
+        # Write MBR with FAT32 LBA partition 1 @ sector 2048
+        mbr = bytearray((DOS71_BASE / "mbr.bin").read_bytes())
+        mbr[446:510] = b"\x00" * 64
+        # Active=0x80, CHS start=0/32/33, type=0x0C (FAT32 LBA), CHS end=FE/FF/FF
+        struct.pack_into("<BBBBBBBBII", mbr, 446, 0x80, 0x20, 0x21, 0x00, 0x0C, 0xFE, 0xFF, 0xFF, 2048, part_sectors)
+        mbr[510:512] = b"\x55\xAA"
+        f.seek(0)
+        f.write(mbr)
+
+    img_spec = f"{vhd_path}@@{part_offset}"
+    # Format FAT32 partition
+    subprocess.check_call([
+        MFORMAT, "-i", img_spec, "-F", "-v", label,
+        "-T", str(part_sectors), "-h", "255", "-s", "63", "-H", "2048", "::"
+    ], stdout=subprocess.DEVNULL)
+
+    # Splice real MS-DOS 7.1 VBR boot code (sectors 0 and 2, keeping mformat's BPB bytes 0..89!)
+    vbr0_src = (DOS71_BASE / "vbr0.bin").read_bytes()
+    vbr2_src = (DOS71_BASE / "vbr2.bin").read_bytes()
+    with open(vhd_path, "r+b") as f:
+        f.seek(part_offset)
+        cur_vbr0 = bytearray(f.read(512))
+        cur_vbr0[0:3] = vbr0_src[0:3]
+        cur_vbr0[90:512] = vbr0_src[90:512]
+        f.seek(part_offset)
+        f.write(cur_vbr0)
+        f.seek(part_offset + 1024)
+        f.write(vbr2_src)
+        # Also mirror into backup boot sector (sector 6 and 8)
+        bk = struct.unpack_from("<H", cur_vbr0, 50)[0]
+        if bk:
+            f.seek(part_offset + bk * 512)
+            f.write(cur_vbr0)
+            f.seek(part_offset + (bk + 2) * 512)
+            f.write(vbr2_src)
+
+    # Copy IO.SYS, MSDOS.SYS, COMMAND.COM FIRST so MS-DOS 7.1 boot finds IO.SYS at root start
+    for sysf in ("IO.SYS", "MSDOS.SYS", "COMMAND.COM"):
+        sp = stage_root / sysf
+        if sp.exists():
+            subprocess.check_call([MCOPY, "-i", img_spec, "-o", str(sp), f"::/{sysf}"], stdout=subprocess.DEVNULL)
+    subprocess.run([MATTRIB, "-i", img_spec, "+r", "+s", "+h", "::/IO.SYS"], check=False, stdout=subprocess.DEVNULL)
+    subprocess.run([MATTRIB, "-i", img_spec, "+r", "+s", "+h", "::/MSDOS.SYS"], check=False, stdout=subprocess.DEVNULL)
+
+    # Batch copy all remaining top-level items from stage_root
+    items = [str(p) for p in sorted(stage_root.iterdir()) if p.name.upper() not in ("IO.SYS", "MSDOS.SYS", "COMMAND.COM")]
+    if items:
+        subprocess.check_call([MCOPY, "-i", img_spec, "-s", "-o", "-n", *items, "::/"], stdout=subprocess.DEVNULL)
+
+    fix_fat32_fsinfo(vhd_path, part_offset)
+
+    # Append 512-byte VHD footer
+    with open(vhd_path, "ab") as f:
+        f.write(make_vhd_footer(raw_size))
+
+
+def write_boot_files(stage_root: Path, fullscreen_ansi: bool = True) -> None:
+    """Install MS-DOS 7.1 + CONFIG.SYS + AUTOEXEC.BAT + SETVIDEO.BAT + MyMenu."""
+    # Copy base DOS/DRIVERS/MYMENU/IO.SYS/MSDOS.SYS/COMMAND.COM
+    for item in (DOS71_BASE / "root").iterdir():
+        dst = stage_root / item.name
+        if item.is_dir():
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(item, dst)
+        else:
+            shutil.copy2(item, dst)
+
+    (stage_root / "TMP").mkdir(exist_ok=True)
+    (stage_root / "GAMES").mkdir(exist_ok=True)
+    (stage_root / "W3X").mkdir(exist_ok=True)
+    # Install real 16-bit FreeDOS CHOICE.EXE (standard MS-DOS CHOICE /C:123 /N /T:1,5 syntax — NOT JChoice!)
+    fd_choice = Path("/Users/flynnsbit/Projects/exodos-toolkit/macos/ExoDOSToolkit/dist/dmg-staging/eXoDOS Toolkit.app/Contents/Resources/dosassets/freedos/FDOS/BIN/CHOICE.EXE")
+    if not fd_choice.exists():
+        fd_choice = Path("/Users/flynnsbit/Projects/dosforge/dosassets/freedos/FDOS/BIN/CHOICE.EXE")
+    if fd_choice.exists():
+        shutil.copy2(fd_choice, stage_root / "DOS" / "CHOICE.EXE")
+    subst_exe = Path("/Users/flynnsbit/Projects/ExoDOSConverter/data/native/hw/SUBST.EXE")
+    if subst_exe.exists():
+        shutil.copy2(subst_exe, stage_root / "DOS" / "SUBST.EXE")
+    # Ensure MYMENU/UTILS/IMGTRY.BAT uses bracket syntax so quoted CD paths with spaces work cleanly
+    drv_imgtry = stage_root / "DRIVERS" / "IMGTRY.BAT"
+    mm_imgtry = stage_root / "MYMENU" / "utils" / "IMGTRY.BAT"
+    if drv_imgtry.exists() and mm_imgtry.exists():
+        shutil.copy2(drv_imgtry, mm_imgtry)
+
+    # Ensure MSDOS.SYS boots DOS cleanly (BootGUI=0)
+    (stage_root / "MSDOS.SYS").write_bytes(
+        b"[Options]\r\nBootGUI=0\r\nLogo=0\r\nBootMulti=0\r\n"
+        + b";xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n" * 18
+    )
+
+    # CONFIG.SYS: default EXTENDED (HIMEM + XCDROM, NO EMM386 conflict with Win3.1 WIN /3!)
+    config_sys = """REM eXoWin3x MiSTer z486 Pack - MS-DOS 7.1 (W3XSTART patched for WIN /3)
+[MENU]
+MENUDEFAULT=WIN3X,1
+MENUITEM=WIN3X,Windows 3.1 (HIMEM + CD-ROM, optimal for WIN /3 S3 Accel)
+MENUITEM=EMM386,EMM386 (HIMEM + EMM386 NOEMS + CD-ROM)
+MENUITEM=CLEAN,CLEAN (DOS prompt, CD-ROM only)
+MENUCOLOR=15,1
+
+[WIN3X]
+SET MEMMGR=WIN3X
+DEVICE=C:\\DOS\\HIMEM.SYS /TESTMEM:OFF
+DOS=HIGH
+DEVICE=C:\\DOS\\SETVER.EXE
+DEVICE=C:\\DRIVERS\\XCDROM.SYS /D:IDE-CD
+SHELL=C:\\COMMAND.COM /E:2048 /P
+
+[EMM386]
+SET MEMMGR=EMM386
+DEVICE=C:\\DOS\\HIMEM.SYS /TESTMEM:OFF
+DEVICE=C:\\DOS\\EMM386.EXE NOEMS X=C000-CFFF
+DOS=HIGH,UMB
+DEVICEHIGH=C:\\DOS\\SETVER.EXE
+DEVICEHIGH=C:\\DRIVERS\\XCDROM.SYS /D:IDE-CD
+SHELL=C:\\COMMAND.COM /E:2048 /P
+
+[CLEAN]
+SET MEMMGR=CLEAN
+DEVICE=C:\\DOS\\HIMEM.SYS /TESTMEM:OFF
+DEVICE=C:\\DRIVERS\\XCDROM.SYS /D:IDE-CD
+SHELL=C:\\COMMAND.COM /E:2048 /P
+
+[COMMON]
+FILES=80
+BUFFERS=30
+FCBS=4,0
+STACKS=9,256
+LASTDRIVE=Z
+NUMLOCK=ON
+"""
+    (stage_root / "CONFIG.SYS").write_bytes(config_sys.replace("\n", "\r\n").encode("ascii"))
+
+    # AUTOEXEC.BAT
+    autoexec_bat = """@ECHO OFF
+REM eXoWin3x MiSTer z486 Pack (SB16 A220 I7 D1 H5 P330 + S3 Vision864 Accel)
+IF EXIST C:\\DRIVERS\\SBCTL.EXE C:\\DRIVERS\\SBCTL.EXE I7 T6 >NUL
+SET SOUND=C:\\SB16
+SET BLASTER=A220 I7 D1 H5 P330 T6
+SET MIDI=SYNTH:1 MAP:E
+SET TEMP=C:\\TMP
+SET TMP=C:\\TMP
+PATH=C:\\;C:\\WINDOWS;C:\\DOS;C:\\DRIVERS;C:\\DRIVERS\\HW;C:\\MYMENU;C:\\MYMENU\\UTILS
+PROMPT $P$G
+IF EXIST C:\\DRIVERS\\SHSUCDX.COM C:\\DRIVERS\\SHSUCDX.COM /D:IDE-CD /L:D /V /C
+IF EXIST C:\\FAKESHAR.COM C:\\FAKESHAR.COM >NUL
+IF "%CONFIG%"=="CLEAN" GOTO END
+IF EXIST C:\\DRIVERS\\CUTEPACK\\CTMOUSE.EXE C:\\DRIVERS\\CUTEPACK\\CTMOUSE.EXE >NUL
+IF EXIST C:\\MYMENU\\UTILS\\DOSLFNM.COM C:\\MYMENU\\UTILS\\DOSLFNM.COM >NUL
+CLS
+IF EXIST C:\\RUNMENU.BAT CALL C:\\RUNMENU.BAT
+:END
+"""
+    (stage_root / "AUTOEXEC.BAT").write_bytes(autoexec_bat.replace("\n", "\r\n").encode("ascii"))
+
+    # RUNMENU.BAT
+    (stage_root / "RUNMENU.BAT").write_bytes(
+        b"@ECHO OFF\r\n:LOOP\r\nC:\r\nCD \\MYMENU\r\n"
+        b"IF EXIST C:\\MYMENU\\MENU.BAT CALL C:\\MYMENU\\MENU.BAT\r\n"
+        b"IF NOT EXIST C:\\MYMENU\\MENU.BAT IF EXIST C:\\MYMENU\\MYMENU.EXE C:\\MYMENU\\MYMENU.EXE C:\\GAMES\r\n"
+        b"GOTO LOOP\r\n"
+    )
+
+    # SETVIDEO.BAT: switch active Windows 3.1 display driver between S3 (MiSTer S3 core) and VBE (generic)
+    setvideo = """@ECHO OFF
+IF /I "%1"=="VBE" GOTO USEVBE
+IF /I "%1"=="S3" GOTO USES3
+ECHO Usage: SETVIDEO S3   (MiSTer z486 Win3x S3 Vision864 Accelerated Core - default)
+ECHO        SETVIDEO VBE  (Generic VESA VBESVGA driver for non-S3 cores / QEMU)
+IF EXIST C:\\W3X\\USE_VBE.FLG ECHO Current mode: VBE (VBESVGA.DRV)
+IF NOT EXIST C:\\W3X\\USE_VBE.FLG ECHO Current mode: S3 (S3VSND.DRV + fastmmio)
+GOTO END
+:USEVBE
+ECHO VBE > C:\\W3X\\USE_VBE.FLG
+ECHO Switched to VBESVGA.DRV (640x480x256 VESA).
+GOTO END
+:USES3
+IF EXIST C:\\W3X\\USE_VBE.FLG DEL C:\\W3X\\USE_VBE.FLG
+ECHO Switched to S3VSND.DRV (S3 Vision864 8514/A Hardware Accelerated).
+:END
+"""
+    (stage_root / "SETVIDEO.BAT").write_bytes(setvideo.replace("\n", "\r\n").encode("ascii"))
+
+    # Configure MyMenu (fullscreen 80x25 ANSI + 2.0s quick-menu delay)
+    mymenu_ini = stage_root / "MYMENU" / "MYMENU.INI"
+    if mymenu_ini.exists():
+        ini_txt = mymenu_ini.read_text(encoding="latin1", errors="ignore")
+        if fullscreen_ansi:
+            if re.search(r"(?i)^FullscreenAnsi=", ini_txt, re.M):
+                ini_txt = re.sub(r"(?i)^FullscreenAnsi=.*$", "FullscreenAnsi=1", ini_txt, flags=re.M)
+            else:
+                ini_txt += "\r\nFullscreenAnsi=1\r\n"
+            if re.search(r"(?i)^OverlayDelay=", ini_txt, re.M):
+                ini_txt = re.sub(r"(?i)^OverlayDelay=.*$", "OverlayDelay=2000", ini_txt, flags=re.M)
+            else:
+                ini_txt += "OverlayDelay=2000\r\n"
+            mymenu_ini.write_bytes(ini_txt.replace("\r\n", "\n").replace("\n", "\r\n").encode("latin1"))
+
+
+def build_pack(
+    games: list[dict],
+    pack_name: str,
+    out_dir: Path,
+    stage_dir: Path,
+    generate_ansi: bool = False,
+    resume: bool = False,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cd_out_root = out_dir / "cd"
+    cd_out_root.mkdir(parents=True, exist_ok=True)
+    if stage_dir.exists() and not resume:
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    write_boot_files(stage_dir, fullscreen_ansi=True)
+
+    win_dir = stage_dir / "WINDOWS"
+    win_dir.mkdir(exist_ok=True)
+    sb16_dir = stage_dir / "SB16"
+    sb16_dir.mkdir(exist_ok=True)
+
+    # Install VBESVGA files into C:\WINDOWS\SYSTEM\ up front
+    win_sys = win_dir / "SYSTEM"
+    win_sys.mkdir(parents=True, exist_ok=True)
+    for fn in ("VBESVGA.DRV", "VDDVBE.386", "VBEVMDIB.3GR"):
+        shutil.copy2(VBESVGA_DIR / fn, win_sys / fn)
+
+    # Track merged WINDOWS files (lowercase rel -> size) so we build the union cleanly
+    win_files_seen: dict[str, int] = {}
+    if resume:
+        for p in win_dir.rglob("*"):
+            if p.is_file():
+                win_files_seen[p.relative_to(win_dir).as_posix().lower()] = p.stat().st_size
+    sb16_copied = resume and any(sb16_dir.rglob("*"))
+    have_runexit = (stage_dir / "RUNEXIT.EXE").exists()
+    have_fakeshar = (stage_dir / "FAKESHAR.COM").exists()
+    used_short83: set[str] = set()
+    manifest: list[dict] = []
+
+    # Pre-assign 8.3 short names and launch 6-way parallel SMB zip prefetcher (sliding window of 8)
+    prepared: list[tuple[int, dict, str, str]] = []
+    for idx, g in enumerate(games, 1):
+        s83 = make_83_dir(g["short_dir"], used_short83)
+        disp = sanitize_display_dir(g["title"], g.get("year", ""))
+        prepared.append((idx, g, s83, disp))
+
+    zip_cache = stage_dir.parent / "_zip_prefetch"
+    zip_cache.mkdir(parents=True, exist_ok=True)
+
+    def _prefetch_one(src: Path, dst: Path, marker: Path) -> Path | None:
+        if resume and marker.exists():
+            return None
+        if dst.exists() and dst.stat().st_size == src.stat().st_size:
+            return dst
+        tmp = dst.with_suffix(".part")
+        subprocess.check_call(["cp", str(src), str(tmp)])
+        tmp.rename(dst)
+        return dst
+
+    prefetch_ex = ThreadPoolExecutor(max_workers=6)
+    prefetch_futs: dict[int, Any] = {}
+    WINDOW = 8
+    for j in range(min(WINDOW, len(prepared))):
+        _, gj, s83j, _ = prepared[j]
+        prefetch_futs[j] = prefetch_ex.submit(_prefetch_one, ZIPS_DIR / gj["zip_name"], zip_cache / f"{s83j}.zip", stage_dir / "W3X" / s83j / ".staged_ok")
+
+    for pos_i, (idx, g, short83, disp_dir) in enumerate(prepared):
+        # Queue next zip into sliding prefetch window
+        nxt_j = pos_i + WINDOW
+        if nxt_j < len(prepared):
+            _, gj, s83j, _ = prepared[nxt_j]
+            prefetch_futs[nxt_j] = prefetch_ex.submit(_prefetch_one, ZIPS_DIR / gj["zip_name"], zip_cache / f"{s83j}.zip", stage_dir / "W3X" / s83j / ".staged_ok")
+
+        title = g["title"]
+        year = g.get("year", "")
+        zip_name = g["zip_name"]
+        short_orig = g["short_dir"]
+        zip_path = ZIPS_DIR / zip_name
+
+        # Read dosbox.conf
+        conf_path = CONF_ROOT / short_orig / "dosbox.conf"
+        autoexec = ""
+        if conf_path.exists():
+            ctxt = conf_path.read_text(encoding="latin1", errors="ignore")
+            pos = ctxt.lower().find("[autoexec]")
+            autoexec = ctxt[pos:] if pos >= 0 else ""
+
+        expected_discs = parse_imgmount_discs(autoexec)
+        game_w3x_dir = stage_dir / "W3X" / short83
+        game_w3x_dir.mkdir(parents=True, exist_ok=True)
+        winini_dir = game_w3x_dir / "_WININI"
+        winini_dir.mkdir(parents=True, exist_ok=True)
+        game_cd_dir = cd_out_root / short83.lower()
+        staged_marker = game_w3x_dir / ".staged_ok"
+
+        extracted_discs: list[str] = []
+        game_top_dirs: set[str] = set()
+        raw_system_ini = ""
+
+        if resume and staged_marker.exists():
+            print(f"[{idx:3d}/{len(games)}] Reusing staged {title} ({year}) -> W3X\\{short83}", flush=True)
+            _ = prefetch_futs[pos_i].result()
+            meta_saved = json.loads(staged_marker.read_text())
+            game_top_dirs = set(meta_saved.get("game_top_dirs", []))
+            ordered_discs = list(meta_saved.get("discs", []))
+            # Ensure WinG profiles, VBE color depth, and run.bat RUNEXIT CWD fix are applied on resume too
+            wini_p = winini_dir / "WIN.INI"
+            if wini_p.exists():
+                wt = wini_p.read_text(encoding="latin1", errors="ignore")
+                wini_p.write_bytes(ensure_wing_profiles(wt).encode("latin1", errors="replace"))
+            s3_p = winini_dir / "SYS_S3.INI"
+            if s3_p.exists():
+                s3_txt = s3_p.read_text(encoding="latin1", errors="ignore")
+                (winini_dir / "SYS_VBE.INI").write_bytes(patch_system_ini(s3_txt, "vbe").encode("latin1", errors="replace"))
+            patch_game_run_bats(game_w3x_dir, short83, game_top_dirs)
+        else:
+            print(f"[{idx:3d}/{len(games)}] Staging {title} ({year}) -> W3X\\{short83} ...", flush=True)
+            tmp_zip = prefetch_futs[pos_i].result()
+            with zipfile.ZipFile(tmp_zip, "r") as zf:
+                # Find common top-level prefix inside zip (usually <short_orig>/)
+                names = zf.namelist()
+                top_prefixes = {n.split("/")[0] for n in names if "/" in n}
+                strip_prefix = (next(iter(top_prefixes)) + "/") if len(top_prefixes) == 1 else ""
+
+                for info in zf.infolist():
+                    rel = info.filename
+                    if strip_prefix and rel.startswith(strip_prefix):
+                        rel = rel[len(strip_prefix):]
+                    rel = rel.strip("/")
+                    if not rel:
+                        continue
+                    parts = rel.split("/")
+                    top = parts[0]
+                    top_low = top.lower()
+                    if info.is_dir():
+                        # Preserve empty game subdirectories (e.g. NINE/LR_GAMES, KA/BATMANCM/MOVIES)
+                        if top_low not in SKIP_TOP_DIRS and top_low not in ("cd", "cd1", "cd2", "cd3", "iso", "disc", "disk"):
+                            d_dst = game_w3x_dir / Path(*parts)
+                            d_dst.mkdir(parents=True, exist_ok=True)
+                        continue
+                    fname_low = parts[-1].lower()
+
+                    # Grab shared root utilities once
+                    if len(parts) == 1:
+                        if fname_low == "runexit.exe" and not have_runexit:
+                            (stage_dir / "RUNEXIT.EXE").write_bytes(zf.read(info))
+                            have_runexit = True
+                            continue
+                        if fname_low == "fakeshar.com" and not have_fakeshar:
+                            (stage_dir / "FAKESHAR.COM").write_bytes(zf.read(info))
+                            have_fakeshar = True
+                            continue
+                        if fname_low in SKIP_ROOT_FILES or fname_low.endswith(".ba1"):
+                            continue
+
+                    # Shared SB16 tree (copy once)
+                    if top_low == "sb16":
+                        if not sb16_copied:
+                            dst = stage_dir / Path(*parts)
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.write_bytes(zf.read(info))
+                        continue
+
+                    # Skip duplicate drivers/ folder
+                    if top_low == "drivers":
+                        continue
+
+                    # WINDOWS tree: INIs go to per-game _WININI, everything else merges into unified C:\WINDOWS
+                    if top_low == "windows":
+                        sub_rel = "/".join(parts[1:])
+                        sub_low = sub_rel.lower()
+                        if len(parts) == 2 and fname_low.endswith(".ini"):
+                            data = zf.read(info)
+                            if fname_low == "system.ini":
+                                raw_system_ini = data.decode("latin1", errors="ignore")
+                            else:
+                                (winini_dir / parts[-1].upper()).write_bytes(data)
+                            continue
+                        # Merge non-INI WINDOWS file (keep first/base copy for core OS files, add missing DLLs/etc.)
+                        if sub_low not in win_files_seen:
+                            # Don't overwrite our VBESVGA files
+                            if sub_low in ("system/vbesvga.drv", "system/vddvbe.386", "system/vbevmdib.3gr"):
+                                continue
+                            dst = win_dir / Path(*parts[1:])
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            dst.write_bytes(zf.read(info))
+                            win_files_seen[sub_low] = info.file_size
+                        continue
+
+                    # CD / Floppy media images -> external <pack_dir>/cd/<short83>/
+                    # Only treat .bin/.img as external CD media when game actually uses imgmount OR file > 10MB (avoids stealing small game data files like EDI3D.BIN!)
+                    ext = Path(fname_low).suffix
+                    is_cd_image = (
+                        ext in (".cue", ".iso", ".ccd", ".sub", ".mds", ".mdf", ".chd")
+                        or (ext in (".bin", ".img") and (bool(expected_discs) or info.file_size > 10 * 1024 * 1024))
+                    )
+                    if is_cd_image and (top_low in ("cd", "cd1", "cd2", "cd3", "iso", "disc", "disk") or info.file_size > 10 * 1024 * 1024 or ext in (".cue", ".iso", ".ccd")):
+                        game_cd_dir.mkdir(parents=True, exist_ok=True)
+                        dst = game_cd_dir / parts[-1]
+                        if not dst.exists() or dst.stat().st_size != info.file_size:
+                            with zf.open(info) as src_f, open(dst, "wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                        if ext in (".cue", ".iso", ".ccd"):
+                            extracted_discs.append(parts[-1])
+                        continue
+
+                    # Regular game file -> C:\W3X\<short83>\...
+                    if len(parts) > 1 and top_low not in SYSTEM_PROTECTED_ROOTS:
+                        game_top_dirs.add(top)
+                    dst = game_w3x_dir / Path(*parts)
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info) as src_f, open(dst, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f, length=512 * 1024)
+
+            tmp_zip.unlink(missing_ok=True)
+            if not sb16_copied and any(sb16_dir.rglob("*")):
+                sb16_copied = True
+
+            # Fix .cue references and pick ordered disc list
+            ordered_discs: list[str] = []
+            if game_cd_dir.exists():
+                for cf in game_cd_dir.glob("*.cue"):
+                    fix_cue_file(cf, game_cd_dir)
+                for cf in game_cd_dir.glob("*.CUE"):
+                    fix_cue_file(cf, game_cd_dir)
+                avail = {p.name.lower(): p.name for p in game_cd_dir.iterdir() if p.is_file()}
+                for ed in expected_discs:
+                    bn = Path(ed).name.lower()
+                    if bn in avail and avail[bn] not in ordered_discs:
+                        ordered_discs.append(avail[bn])
+                for d in sorted(extracted_discs):
+                    if d not in ordered_discs:
+                        ordered_discs.append(d)
+
+            # Rewrite C:\<topdir> paths in all per-game _WININI\*.INI files (preserve CRLF!)
+            for ini_p in winini_dir.glob("*.INI"):
+                raw = ini_p.read_bytes()
+                if b"\x00" not in raw[:512]:
+                    txt = raw.decode("latin1", errors="ignore")
+                    rew = rewrite_ini_and_paths(txt, short83, game_top_dirs)
+                    if ini_p.name.upper() == "WIN.INI":
+                        rew = ensure_wing_profiles(rew)
+                    else:
+                        rew = rew.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+                    ini_p.write_bytes(rew.encode("latin1", errors="replace"))
+
+            # Generate SYS_S3.INI and SYS_VBE.INI
+            sys_rew = rewrite_ini_and_paths(raw_system_ini, short83, game_top_dirs)
+            (winini_dir / "SYS_S3.INI").write_bytes(patch_system_ini(sys_rew, "s3").encode("latin1", errors="replace"))
+            (winini_dir / "SYS_VBE.INI").write_bytes(patch_system_ini(sys_rew, "vbe").encode("latin1", errors="replace"))
+
+            # Also keep default base C:\WINDOWS\SYSTEM.INI & WIN.INI seeded from first game
+            if idx == 1:
+                shutil.copy2(winini_dir / "SYS_S3.INI", win_dir / "SYSTEM.INI")
+                if (winini_dir / "WIN.INI").exists():
+                    shutil.copy2(winini_dir / "WIN.INI", win_dir / "WIN.INI")
+
+            # Rewrite paths & fix MS-DOS `if errorlevel = N` in game's own .bat/.ini/.win/.cfg files
+            patch_game_run_bats(game_w3x_dir, short83, game_top_dirs)
+
+            staged_marker.write_text(json.dumps({"game_top_dirs": sorted(game_top_dirs), "discs": ordered_discs}))
+        # Ensure RUNEXIT.EXE is also in C:\WINDOWS\ so `WIN /3 RUNEXIT <exe>` finds it on PATH without resetting CWD to C:\!
+        if (stage_dir / "RUNEXIT.EXE").exists() and not (win_dir / "RUNEXIT.EXE").exists():
+            shutil.copy2(stage_dir / "RUNEXIT.EXE", win_dir / "RUNEXIT.EXE")
+        # Create MyMenu entry in C:\GAMES\<Display Title (Year)>\ AND pure-8.3 C:\W3X\<short83>\START.BAT
+        menu_dir = stage_dir / "GAMES" / disp_dir
+        menu_dir.mkdir(parents=True, exist_ok=True)
+        start_bat, cmd_summary = convert_dosbox_autoexec_to_bat(
+            autoexec, short83, game_w3x_dir, ordered_discs, game_top_dirs
+        )
+        (menu_dir / "1_Start.bat").write_bytes(start_bat.encode("cp437", errors="replace"))
+        (game_w3x_dir / "START.BAT").write_bytes(start_bat.encode("cp437", errors="replace"))
+        (menu_dir / "AUTORUN.BAT").write_bytes(b"@ECHO OFF\r\nCALL 1_Start.bat\r\n")
+        about_txt = (
+            f"Title: {title}\r\n"
+            f"Year:  {year}\r\n"
+            f"Genre: {g.get('genre', '')}\r\n"
+            f"Dir:   C:\\W3X\\{short83}\r\n"
+            f"CDs:   {', '.join(ordered_discs) if ordered_discs else 'None (HDD)'}\r\n"
+        )
+        (menu_dir / "2_About.txt").write_bytes(about_txt.encode("cp437", errors="replace"))
+
+        manifest.append({
+            "index": idx,
+            "title": title,
+            "year": year,
+            "genre": g.get("genre", ""),
+            "short_orig": short_orig,
+            "short83": short83,
+            "display_dir": disp_dir,
+            "discs": ordered_discs,
+            "cmd_summary": cmd_summary,
+            "game_top_dirs": sorted(game_top_dirs),
+        })
+
+    prefetch_ex.shutdown(wait=True)
+    # Optional ANSI README art generation via ExoDOSConverter
+    if generate_ansi:
+        try:
+            sys.path.insert(0, "/Users/flynnsbit/Projects/ExoDOSConverter")
+            import mistereadmeans  # type: ignore
+            # Generate crisp CP437 metadata + art ANSI cards for MyMenu
+            print("Generating MyMenu 80x25 ANSI art cards (README.ANS & README2.ANS)...", flush=True)
+            _generate_win3x_ansi_cards(stage_dir / "GAMES", manifest)
+        except Exception as exc:
+            print(f"Warning: ANSI generation fallback ({exc}); generating clean CP437 cards...", flush=True)
+            _generate_win3x_ansi_cards(stage_dir / "GAMES", manifest)
+
+    # Calculate VHD size: staged bytes + 20% headroom (min 256 MB, aligned to 64 MB)
+    total_bytes = sum(p.stat().st_size for p in stage_dir.rglob("*") if p.is_file())
+    need_mb = max(256, int((total_bytes * 1.25) / (1024 * 1024)) + 96)
+    size_mb = ((need_mb + 63) // 64) * 64
+    vhd_path = out_dir / f"{pack_name}.vhd"
+    print(f"Creating {size_mb} MB FAT32 VHD ({total_bytes/(1024*1024):.1f} MB staged) -> {vhd_path} ...", flush=True)
+    create_fat32_vhd(vhd_path, size_mb, stage_dir, label=pack_name[:11].upper())
+
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    print(f"DONE! Pack built: {vhd_path} ({vhd_path.stat().st_size/(1024*1024):.1f} MB)", flush=True)
+    return vhd_path
+
+
+def _generate_win3x_ansi_cards(games_dir: Path, manifest: list[dict]) -> None:
+    """Generate clean 80x25 CP437 ANSI README.ANS (art/title) & README2.ANS (metadata) for MyMenu."""
+    # Check if ExoDOSConverter ansi_studio / mistereadmeans has local TheDraw/Pillow art converter
+    sys.path.insert(0, "/Users/flynnsbit/Projects/ExoDOSConverter")
+    img_root = EXO_ROOT / "Images" / "Windows 3x"
+    box_dirs = [
+        img_root / "Box - Front",
+        img_root / "Screenshot - Game Title",
+        img_root / "Screenshot - Gameplay",
+        img_root / "Clear Logo",
+    ]
+    # Pre-index available images quickly
+    img_map: dict[str, Path] = {}
+    for bd in box_dirs:
+        if bd.is_dir():
+            for p in bd.iterdir():
+                if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                    stem = re.sub(r"-\d+$", "", p.stem).lower()
+                    if stem not in img_map:
+                        img_map[stem] = p
+
+    try:
+        from PIL import Image
+        has_pil = True
+    except ImportError:
+        has_pil = False
+
+    # VGA 16-color palette for fast half-block CP437 ANSI art conversion
+    PAL16 = [
+        (0,0,0), (0,0,170), (0,170,0), (0,170,170),
+        (170,0,0), (170,0,170), (170,85,0), (170,170,170),
+        (85,85,85), (85,85,255), (85,255,85), (85,255,255),
+        (255,85,85), (255,85,255), (255,255,85), (255,255,255),
+    ]
+    FG_CODES = [30,34,32,36,31,35,33,37, 90,94,92,96,91,95,93,97]
+    BG_CODES = [40,44,42,46,41,45,43,47]
+
+    def nearest16(r, g, b, max_c=16):
+        best_i, best_d = 0, 10**9
+        for i in range(max_c):
+            pr, pg, pb = PAL16[i]
+            d = (r-pr)**2 + (g-pg)**2 + (b-pb)**2
+            if d < best_d:
+                best_d, best_i = d, i
+        return best_i
+
+    def img_to_ansi80x24(img_path: Path, title: str, year: str) -> bytes:
+        im = Image.open(img_path).convert("RGB").resize((80, 48), Image.Resampling.LANCZOS)
+        px = im.load()
+        out = ["\x1b[0m\x1b[2J\x1b[H"]
+        for row in range(24):
+            prev = None
+            for col in range(80):
+                tr, tg, tb = px[col, row*2]
+                br, bg, bb = px[col, row*2 + 1]
+                fg = nearest16(tr, tg, tb, 16)
+                bgc = nearest16(br, bg, bb, 8)
+                fg_s = f"{'1;' if fg>=8 else '0;'}{30 + [0,4,2,6,1,5,3,7][fg%8]}"
+                bg_s = str(BG_CODES[bgc])
+                code = f"{fg_s};{bg_s}"
+                if code != prev:
+                    out.append(f"\x1b[{code}m")
+                    prev = code
+                out.append("\xdf")  # CP437 upper half block
+            if row < 23:
+                out.append("\r\n")
+        # Title bar on row 25
+        bar = f" {title} ({year}) — Windows 3.1 S3 Accelerated ".center(80)[:80]
+        out.append(f"\r\n\x1b[1;37;44m{bar}\x1b[0m")
+        return "".join(out).encode("latin1")
+
+    for item in manifest:
+        mdir = games_dir / item["display_dir"]
+        title = item["title"]
+        year = item["year"]
+        genre = item["genre"]
+        discs = item["discs"]
+        # README2.ANS: crisp metadata card
+        meta = [
+            "\x1b[0m\x1b[2J\x1b[H",
+            "\x1b[1;37;44m" + " eXoWin3x Top 100 — MiSTer z486 S3 Accelerated Pack ".center(80) + "\x1b[0m\r\n\r\n",
+            f"  \x1b[1;33mTitle:\x1b[0m    \x1b[1;37m{title}\x1b[0m\r\n",
+            f"  \x1b[1;33mYear:\x1b[0m     {year}\r\n",
+            f"  \x1b[1;33mGenre:\x1b[0m    {genre}\r\n",
+            f"  \x1b[1;33mFolder:\x1b[0m   C:\\W3X\\{item['short83']}\r\n",
+            f"  \x1b[1;33mMedia:\x1b[0m    {'CD-ROM (' + ', '.join(discs) + ')' if discs else 'Hard Disk (No CD required)'}\r\n",
+            "  \x1b[1;33mDisplay:\x1b[0m  S3 Vision864 640x480x256 (8514/A Hardware Accel)\r\n",
+            "  \x1b[1;33mAudio:\x1b[0m    Sound Blaster 16 (A220 I7 D1 H5 P330) + OPL3\r\n\r\n",
+            "  \x1b[1;36mPress ENTER to launch directly into Windows 3.1!\x1b[0m\r\n",
+        ]
+        (mdir / "README2.ANS").write_bytes("".join(meta).encode("cp437", errors="replace"))
+
+        # README.ANS: 80x25 half-block ANSI art from LaunchBox cover/title image if available
+        key = re.sub(r"[:/\\*?\"<>|]", "_", title).lower()
+        img_p = img_map.get(title.lower()) or img_map.get(key)
+        if has_pil and img_p and img_p.exists():
+            try:
+                (mdir / "README.ANS").write_bytes(img_to_ansi80x24(img_p, title, year))
+                continue
+            except Exception:
+                pass
+        shutil.copy2(mdir / "README2.ANS", mdir / "README.ANS")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--games-json", required=True)
+    ap.add_argument("--name", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--stage", required=True)
+    ap.add_argument("--ansi", action="store_true")
+    ap.add_argument("--resume", action="store_true")
+    args = ap.parse_args()
+    games = json.loads(Path(args.games_json).read_text())
+    build_pack(games, args.name, Path(args.out), Path(args.stage), generate_ansi=args.ansi, resume=args.resume)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
