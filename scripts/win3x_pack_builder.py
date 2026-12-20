@@ -5,7 +5,7 @@ Architecture:
 - FAT32 MS-DOS 7.1 with 3-byte W3XSTART IO.SYS patch (boots Windows 3.1 WIN /3)
 - Unified C:\\WINDOWS\\ (S3VSND.DRV + VDDS3VSN.386 + SB16 + Win32s + WinG + VFW + QT + merged game DLLs)
 - Bonus VBESVGA.DRV + VDDVBE.386 installed alongside S3 so C:\\SETVIDEO.BAT S3|VBE toggles cleanly
-  (default on VHD is S3 Vision864 fastmmio=on; QEMU sandbox creates C:\\W3X\\USE_VBE.FLG on CoW clone)
+  (default on VHD and QEMU sandbox is native S3 Vision864 S3VSND.DRV + fastmmio=on)
 - Pure 8.3 game data in C:\\W3X\\<SHORTDIR>\\ (zero 16-bit Win3.1 LFN issues)
 - MyMenu entries in C:\\GAMES\\<Display Title (Year)>\\ (1_Start.bat, AUTORUN.BAT, README.ANS, README2.ANS)
 - External CD images in <pack_dir>/cd/<shortdir>/ mounted via MiSTer IMGSET (CALL imgtry ide10 D ...)
@@ -489,12 +489,200 @@ BARE_WIN_DIRECT_OVERRIDES: dict[str, list[str]] = {
 }
 
 
+def inspect_cd_iso9660(cd_dir: Path | None) -> tuple[bool, set[str], bool]:
+    """Inspect ISO9660 disc images in `cd_dir` from first principles.
+
+    Returns (has_associated_files, cd_dirs_lower, iso_parsed):
+      - has_associated_files: True if ANY directory record on the ISO9660 tree has
+        file flag bit 2 (0x04 = Associated File, used by Mac/PC hybrid CDs for
+        resource forks). SHSUCDX misreads associated files as the primary file;
+        Microsoft MSCDEX.EXE skips them properly.
+      - cd_dirs_lower: Set of lowercase relative directory paths (using '/') present
+        on the disc (used to drop bogus DOSBox `cd <shortdir>` commands on D:).
+      - iso_parsed: True if at least one ISO9660 Primary Volume Descriptor was read.
+    """
+    if not cd_dir or not cd_dir.is_dir():
+        return False, set(), False
+    has_assoc = False
+    cd_dirs: set[str] = set()
+    iso_parsed = False
+
+    def _scan_one(img_path: Path) -> None:
+        nonlocal has_assoc, iso_parsed
+        try:
+            fsize = img_path.stat().st_size
+            if fsize < 2048 * 18:
+                return
+            with open(img_path, "rb") as f:
+                # Auto-detect ISO9660 sector stride & user-data offset via PVD at LBA 16
+                stride = 0
+                data_off = 0
+                pvd = b""
+                for cand_stride, cand_off in ((2048, 0), (2352, 16), (2352, 24), (2336, 8)):
+                    pos = 16 * cand_stride + cand_off
+                    if pos + 2048 > fsize:
+                        continue
+                    f.seek(pos)
+                    blk = f.read(2048)
+                    if blk[0:7] == b"\x01CD001\x01":
+                        stride, data_off, pvd = cand_stride, cand_off, blk
+                        break
+                if not stride:
+                    return
+                iso_parsed = True
+
+                def read_extent(lba: int, length: int) -> bytes:
+                    if length <= 0 or length > 2 * 1024 * 1024:
+                        return b""
+                    n_sec = (length + 2047) // 2048
+                    out = bytearray()
+                    for i in range(n_sec):
+                        pos = (lba + i) * stride + data_off
+                        if pos + 2048 > fsize:
+                            break
+                        f.seek(pos)
+                        out.extend(f.read(2048))
+                    return bytes(out[:length])
+
+                root_lba = struct.unpack_from("<I", pvd, 156 + 2)[0]
+                root_len = struct.unpack_from("<I", pvd, 156 + 10)[0]
+                visited: set[int] = set()
+                queue: list[tuple[int, int, str, int]] = [(root_lba, root_len, "", 0)]
+                while queue:
+                    lba, length, prefix, depth = queue.pop(0)
+                    if lba in visited or depth > 6:
+                        continue
+                    visited.add(lba)
+                    buf = read_extent(lba, length)
+                    pos = 0
+                    blen = len(buf)
+                    while pos < blen:
+                        rec_len = buf[pos]
+                        if rec_len == 0:
+                            # Padding to next 2048-byte sector boundary
+                            pos = ((pos // 2048) + 1) * 2048
+                            continue
+                        if pos + rec_len > blen or rec_len < 34:
+                            break
+                        flags = buf[pos + 25]
+                        name_len = buf[pos + 32]
+                        raw_name = buf[pos + 33 : pos + 33 + name_len]
+                        if flags & 0x04:
+                            has_assoc = True
+                        if raw_name not in (b"\x00", b"\x01"):
+                            nm = raw_name.decode("latin1", errors="ignore").split(";")[0].rstrip(".").lower()
+                            if nm and (flags & 0x02):  # directory
+                                rel = f"{prefix}/{nm}" if prefix else nm
+                                cd_dirs.add(rel)
+                                cd_dirs.add(nm)
+                                sub_lba = struct.unpack_from("<I", buf, pos + 2)[0]
+                                sub_len = struct.unpack_from("<I", buf, pos + 10)[0]
+                                queue.append((sub_lba, sub_len, rel, depth + 1))
+                        pos += rec_len
+        except OSError:
+            return
+
+    for p in sorted(cd_dir.iterdir()):
+        if p.is_file() and p.suffix.lower() in (".bin", ".iso", ".img"):
+            _scan_one(p)
+    return has_assoc, cd_dirs, iso_parsed
+
+
+def parse_win31_grp_items(grp_bytes: bytes) -> list[tuple[str, str, str]]:
+    """Parse a Windows 3.1 Program Manager .GRP file (PMCC format) into (name, command, workdir)."""
+    if len(grp_bytes) < 36 or grp_bytes[:4] != b"PMCC":
+        return []
+    c_items = struct.unpack_from("<H", grp_bytes, 32)[0]
+    items: list[tuple[str, str, str]] = []
+
+    def _cstr(off: int) -> str:
+        if off <= 0 or off >= len(grp_bytes):
+            return ""
+        end = grp_bytes.find(b"\x00", off)
+        if end < 0:
+            end = len(grp_bytes)
+        return grp_bytes[off:end].decode("cp437", errors="ignore").strip()
+
+    for i in range(min(c_items, 64)):
+        ptr_off = 34 + i * 2
+        if ptr_off + 2 > len(grp_bytes):
+            break
+        item_off = struct.unpack_from("<H", grp_bytes, ptr_off)[0]
+        if item_off == 0 or item_off + 24 > len(grp_bytes):
+            continue
+        p_name, p_cmd, p_dir = struct.unpack_from("<HHH", grp_bytes, item_off + 18)
+        name = _cstr(p_name)
+        cmd = _cstr(p_cmd)
+        wdir = _cstr(p_dir)
+        if cmd:
+            items.append((name or cmd, cmd, wdir))
+    return items
+
+
+def _auto_bare_win_cmds(
+    grp_items: list[tuple[str, str, str]],
+    short83: str,
+    game_top_dirs: set[str],
+) -> list[str]:
+    """Build direct WIN /3 launch commands from Win3.1 Program Manager .GRP items."""
+    # Filter out readme/uninstall/setup/help/notepad entries to isolate actual game executables
+    skip_words = ("readme", "read me", "uninstall", "setup", "install", "help", "manual", "notepad", "winhelp", "write.exe", "wri", "txt", "hlp")
+    game_items: list[tuple[str, str, str]] = []
+    for name, cmd, wdir in grp_items:
+        low_n = name.lower()
+        low_c = cmd.lower()
+        if any(w in low_n or w in low_c for w in skip_words):
+            continue
+        if not re.search(r"\.(exe|com)\b", low_c):
+            continue
+        game_items.append((name, cmd, wdir))
+    if not game_items:
+        return []
+
+    def _cmd_for_item(cmd: str, wdir: str) -> list[str]:
+        cmd_r = rewrite_ini_and_paths(cmd, short83, game_top_dirs)
+        wdir_r = rewrite_ini_and_paths(wdir, short83, game_top_dirs)
+        seq: list[str] = []
+        if wdir_r:
+            if len(wdir_r) >= 2 and wdir_r[1] == ":":
+                seq.append(wdir_r[:2].upper())
+                sub = wdir_r[2:].strip("\\")
+                if sub:
+                    seq.append(f"CD \\{sub}")
+            else:
+                seq.append(f"CD {wdir_r}")
+        seq.append(f"C:\\WINDOWS\\WIN.COM /3 RUNEXIT {cmd_r}")
+        return seq
+
+    if len(game_items) == 1:
+        return _cmd_for_item(game_items[0][1], game_items[0][2])
+    # Multi-game compilation (2..9 executables): auto-generate FreeDOS CHOICE menu
+    choices = game_items[:9]
+    keys = "".join(str(i) for i in range(1, len(choices) + 1))
+    out = ["ECHO Select Game:"]
+    for i, (nm, _, _) in enumerate(choices, 1):
+        out.append(f"ECHO   {i}) {nm}")
+    out.append(f"CHOICE /C:{keys} /N /T:1,5 Choose [1-{len(choices)}]: ")
+    for i in range(len(choices), 1, -1):
+        out.append(f"IF ERRORLEVEL {i} GOTO G{i}")
+    out.extend(_cmd_for_item(choices[0][1], choices[0][2]))
+    out.append("GOTO GDONE")
+    for i in range(2, len(choices) + 1):
+        out.append(f":G{i}")
+        out.extend(_cmd_for_item(choices[i - 1][1], choices[i - 1][2]))
+        out.append("GOTO GDONE")
+    out.append(":GDONE")
+    return out
+
+
 def convert_dosbox_autoexec_to_bat(
     autoexec: str,
     short83: str,
     game_dir: Path,
     cd_rel_paths: list[str],
     game_top_dirs: set[str],
+    cd_dir: Path | None = None,
+    grp_items: list[tuple[str, str, str]] | None = None,
 ) -> tuple[str, str]:
     """Generate 1_Start.bat (interactive/full) and _AUTO.BAT (direct game launch helper)."""
     lines: list[str] = [
@@ -503,6 +691,9 @@ def convert_dosbox_autoexec_to_bat(
     ]
     # Unload DOSLFNM before WIN /3 (prevents LFN TSR interference with 386 Enhanced Mode)
     lines.append("IF EXIST C:\\MYMENU\\UTILS\\DOSLFNM.COM C:\\MYMENU\\UTILS\\DOSLFNM.COM /u >NUL")
+
+    # Inspect actual ISO9660 disc metadata (associated-file flags & directory tree)
+    cd_has_assoc, cd_dirs, cd_iso_parsed = inspect_cd_iso9660(cd_dir) if cd_rel_paths else (False, set(), False)
 
     # Mount CD-ROM via MiSTer IMGSET if game uses a CD
     if cd_rel_paths:
@@ -516,8 +707,8 @@ def convert_dosbox_autoexec_to_bat(
     lines.append(f"COPY /Y C:\\W3X\\{short83}\\_WININI\\*.INI C:\\WINDOWS >NUL")
     lines.append(f"IF EXIST C:\\W3X\\USE_VBE.FLG COPY /Y C:\\W3X\\{short83}\\_WININI\\SYS_VBE.INI C:\\WINDOWS\\SYSTEM.INI >NUL")
     lines.append(f"IF NOT EXIST C:\\W3X\\USE_VBE.FLG COPY /Y C:\\W3X\\{short83}\\_WININI\\SYS_S3.INI C:\\WINDOWS\\SYSTEM.INI >NUL")
-    # Mac/PC hybrid CDs have ISO9660 Associated Files (FLAGS&4) that SHSUCDX misreads; use Microsoft MSCDEX.EXE
-    if short83 in ("YDKJ2", "YDKJ3", "AWEMM", "DTWB"):
+    # Mac/PC hybrid CDs have ISO9660 Associated Files (FLAGS&4) that SHSUCDX misreads; swap to MSCDEX.EXE automatically!
+    if cd_has_assoc:
         lines.append("IF EXIST C:\\DRIVERS\\SHSUCDX.COM C:\\DRIVERS\\SHSUCDX.COM /u >NUL")
         lines.append("IF EXIST C:\\DOS\\MSCDEX.EXE C:\\DOS\\MSCDEX.EXE /D:IDE-CD /L:D >NUL")
 
@@ -591,8 +782,12 @@ def convert_dosbox_autoexec_to_bat(
             if m_cd:
                 sub = m_cd.group(1).strip().strip('"').replace("\\", "/")
                 if on_cd:
-                    # Skip bogus eXoWin3x shortdir CDs on D: (e.g. `cd Cosmolog`, `cd Burn-Cyc`) that don't exist on the CD
-                    if sub.lower() in (short83.lower(), "cosmolog", "burn-cyc"):
+                    # Skip bogus eXoWin3x shortdir CDs on D: that don't actually exist on the CD ISO9660 tree
+                    sub_norm = sub.strip("/").lower()
+                    if cd_iso_parsed:
+                        if sub_norm not in cd_dirs:
+                            continue
+                    elif sub_norm == short83.lower():
                         continue
                     cmd_lines.append(s_clean)
                     extra_path_dirs.append("D:\\" + sub.replace("/", "\\"))
@@ -637,7 +832,13 @@ def convert_dosbox_autoexec_to_bat(
                         cmd_lines.extend(pre_cd.split("\r\n"))
                     cmd_lines.append(f"C:\\WINDOWS\\WIN.COM /3 {exe_args}")
             elif re.match(r"^win(\.com)?$", s_clean, re.I):
-                cmd_lines.append("C:\\WINDOWS\\WIN.COM /3")
+                auto_cmds = _auto_bare_win_cmds(grp_items or [], short83, game_top_dirs)
+                if auto_cmds:
+                    cmd_lines.extend(auto_cmds)
+                    if any(x.strip().upper() == "D:" for x in auto_cmds):
+                        on_cd = True
+                else:
+                    cmd_lines.append("C:\\WINDOWS\\WIN.COM /3")
             else:
                 s_rew = rewrite_ini_and_paths(s_clean, short83, game_top_dirs)
                 cmd_lines.append(s_rew)
@@ -1128,6 +1329,7 @@ def build_pack(
         extracted_discs: list[str] = []
         game_top_dirs: set[str] = set()
         raw_system_ini = ""
+        game_grp_items: list[tuple[str, str, str]] = []
 
         if resume and staged_marker.exists():
             print(f"[{idx:3d}/{len(games)}] Reusing staged {title} ({year}) -> W3X\\{short83}", flush=True)
@@ -1135,6 +1337,7 @@ def build_pack(
             meta_saved = json.loads(staged_marker.read_text())
             game_top_dirs = set(meta_saved.get("game_top_dirs", []))
             ordered_discs = list(meta_saved.get("discs", []))
+            game_grp_items = [tuple(x) for x in meta_saved.get("grp_items", [])]
             # Ensure WinG profiles, VBE color depth, and run.bat RUNEXIT CWD fix are applied on resume too
             wini_p = winini_dir / "WIN.INI"
             if wini_p.exists():
@@ -1201,6 +1404,9 @@ def build_pack(
                     if top_low == "windows":
                         sub_rel = "/".join(parts[1:])
                         sub_low = sub_rel.lower()
+                        if len(parts) == 2 and fname_low.endswith(".grp"):
+                            if fname_low not in ("main.grp", "access~1.grp", "accessor.grp", "games.grp", "startup.grp", "sb16.grp"):
+                                game_grp_items.extend(parse_win31_grp_items(zf.read(info)))
                         if len(parts) == 2 and fname_low.endswith(".ini"):
                             data = zf.read(info)
                             if fname_low == "system.ini":
@@ -1290,7 +1496,11 @@ def build_pack(
             # Rewrite paths & fix MS-DOS `if errorlevel = N` in game's own .bat/.ini/.win/.cfg files
             patch_game_run_bats(game_w3x_dir, short83, game_top_dirs)
 
-            staged_marker.write_text(json.dumps({"game_top_dirs": sorted(game_top_dirs), "discs": ordered_discs}))
+            staged_marker.write_text(json.dumps({
+                "game_top_dirs": sorted(game_top_dirs),
+                "discs": ordered_discs,
+                "grp_items": game_grp_items,
+            }))
         # Ensure RUNEXIT.EXE is also in C:\WINDOWS\ so `WIN /3 RUNEXIT <exe>` finds it on PATH without resetting CWD to C:\!
         if (stage_dir / "RUNEXIT.EXE").exists() and not (win_dir / "RUNEXIT.EXE").exists():
             shutil.copy2(stage_dir / "RUNEXIT.EXE", win_dir / "RUNEXIT.EXE")
@@ -1298,7 +1508,8 @@ def build_pack(
         menu_dir = stage_dir / "GAMES" / disp_dir
         menu_dir.mkdir(parents=True, exist_ok=True)
         start_bat, cmd_summary = convert_dosbox_autoexec_to_bat(
-            autoexec, short83, game_w3x_dir, ordered_discs, game_top_dirs
+            autoexec, short83, game_w3x_dir, ordered_discs, game_top_dirs,
+            cd_dir=game_cd_dir, grp_items=game_grp_items,
         )
         (menu_dir / "1_Start.bat").write_bytes(start_bat.encode("cp437", errors="replace"))
         (game_w3x_dir / "START.BAT").write_bytes(start_bat.encode("cp437", errors="replace"))

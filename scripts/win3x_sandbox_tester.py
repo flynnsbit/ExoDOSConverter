@@ -195,7 +195,12 @@ def _detect_win31_alert_dialog(w: int, h: int, rgb: bytes) -> bool:
 
 
 def _detect_wing_benchmark(w: int, h: int, rgb: bytes, top_rgb: tuple[int, int, int], unique_colors: int) -> bool:
-    """Detect WinG's red-swirl calibration benchmark window on the Win3.1 grey desktop."""
+    """Detect WinG's red-swirl calibration benchmark window on the Win3.1 grey desktop.
+
+    The real WinG profiling box paints a multi-shade red gradient swirl (51/102/153/204/255,0,0)
+    covering a large centered block on the grey desktop. Requiring >= 3 distinct pure-red
+    gradient shades avoids false positives on flat 16-color red games (e.g. AlienTic).
+    """
     if w < 640 or h < 480 or unique_colors > 28:
         return False
     # Win3.1 desktop grey is ~(160,160,164) or (192,192,192)
@@ -203,14 +208,34 @@ def _detect_wing_benchmark(w: int, h: int, rgb: bytes, top_rgb: tuple[int, int, 
         return False
     stride = w * 3
     red_swirl = 0
+    red_shades: set[int] = set()
     for y in range(int(h * 0.22), int(h * 0.62), 4):
         base = y * stride
         for x in range(int(w * 0.30), int(w * 0.70), 4):
             off = base + x * 3
             r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
-            if r >= 150 and g <= 25 and b <= 25:
+            if r >= 100 and g <= 20 and b <= 20:
                 red_swirl += 1
-    return red_swirl >= 180
+                red_shades.add(r // 25)
+    return red_swirl >= 800 and len(red_shades) >= 3
+
+
+def _detect_win31_boot_logo(w: int, h: int, rgb: bytes, top_rgb: tuple[int, int, int], unique_colors: int) -> bool:
+    """Detect the 640x480 Windows 3.1 VGA boot logo (VGALOGO.RLE: black + cyan (63,160,199))."""
+    if w != 640 or h != 480 or unique_colors > 18 or top_rgb != (0, 0, 0):
+        return False
+    stride = w * 3
+    cyan_px = 0
+    total = 0
+    for y in range(0, h, 8):
+        base = y * stride
+        for x in range(0, w, 8):
+            off = base + x * 3
+            r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+            total += 1
+            if 45 <= r <= 85 and 125 <= g <= 180 and 150 <= b <= 220:
+                cyan_px += 1
+    return (cyan_px / max(1, total)) >= 0.18
 
 
 def qmp_screendump_png(sock: socket.socket, ppm_path: Path, png_path: Path) -> tuple[int, int, dict]:
@@ -237,6 +262,7 @@ def qmp_screendump_png(sock: socket.socket, ppm_path: Path, png_path: Path) -> t
     dom_frac = top_cnt / max(1, total_px)
     alert_dialog = _detect_win31_alert_dialog(w, h, rgb)
     wing_bench = _detect_wing_benchmark(w, h, rgb, top_rgb, unique_colors)
+    boot_logo = _detect_win31_boot_logo(w, h, rgb, top_rgb, unique_colors)
     stats = {
         "width": w,
         "height": h,
@@ -246,6 +272,7 @@ def qmp_screendump_png(sock: socket.socket, ppm_path: Path, png_path: Path) -> t
         "non_black_frac": round(non_black / max(1, total_px), 4),
         "alert_dialog": alert_dialog,
         "wing_benchmark": wing_bench,
+        "boot_logo": boot_logo,
     }
     return w, h, stats
 
@@ -452,6 +479,9 @@ def test_one_game(
             time.sleep(0.2)
             qmp_send_key(sock, "ret")
             time.sleep(3.5)
+            # Load CuteMouse just like normal WIN3X boot (required by DOS/4GW games like 101 Dalmatians!)
+            qmp_type(sock, "C:\\DRIVERS\\CUTEPACK\\CTMOUSE.EXE >NUL\n")
+            time.sleep(0.8)
             qmp_type(sock, f"C:\\W3X\\{short83}\\START.BAT\n")
         else:
             time.sleep(2.5)
@@ -471,14 +501,26 @@ def test_one_game(
         while time.time() < deadline:
             time.sleep(2.5)
             w, h, st = qmp_screendump_png(sock, ppm, png_early)
-            is_gfx_mode = (w >= 640 and h >= 480) or (w == 640 and h == 400 and st["unique_colors"] >= 6)
+            is_gfx_mode = (w >= 640 and h >= 480) or (w == 640 and h == 400 and st["unique_colors"] >= 6) or (w == 320 and h == 200 and st["unique_colors"] >= 8)
             if is_gfx_mode:
+                if st.get("boot_logo"):
+                    # Still on Windows 3.1 VGA boot logo; wait for actual S3 desktop/game to appear
+                    if best_score < 0:
+                        best_score = 0.05
+                        best_stats = st
+                        shutil.copy2(png_early, png_out)
+                    continue
                 if not entered_win:
                     entered_win = True
                     win_enter_t = time.time()
                     time.sleep(6.0)
                     w, h, st = qmp_screendump_png(sock, ppm, png_early)
+                    if st.get("boot_logo"):
+                        entered_win = False
+                        continue
                 score = st["unique_colors"] * (1.0 - min(0.99, st["dominant_frac"]))
+                if w >= 800:
+                    score += 2.0  # Prefer higher-res S3 game screen over transitional 640x480 frame
                 if score > best_score:
                     best_score = score
                     best_stats = st
@@ -486,8 +528,10 @@ def test_one_game(
                 if st["unique_colors"] >= 24 and st["dominant_frac"] < 0.90 and not st.get("wing_benchmark"):
                     time.sleep(4.0)
                     w2, h2, st2 = qmp_screendump_png(sock, ppm, png_early)
-                    if (w2 >= 640 and h2 >= 480) or (w2 == 640 and h2 == 400):
+                    if ((w2 >= 640 and h2 >= 480) or (w2 == 640 and h2 == 400) or (w2 == 320 and h2 == 200)) and not st2.get("boot_logo"):
                         score2 = st2["unique_colors"] * (1.0 - min(0.99, st2["dominant_frac"]))
+                        if w2 >= 800:
+                            score2 += 2.0
                         if score2 >= best_score * 0.8 or st2.get("alert_dialog") or st2.get("wing_benchmark"):
                             best_stats = st2
                             shutil.copy2(png_early, png_out)
@@ -533,6 +577,8 @@ def test_one_game(
         df = best_stats.get("dominant_frac", 1.0)
         alert = bool(best_stats.get("alert_dialog"))
         wing_bench = bool(best_stats.get("wing_benchmark"))
+        boot_logo = bool(best_stats.get("boot_logo"))
+        nbf = best_stats.get("non_black_frac", 0.0)
 
         issues: list[str] = []
         if atapi["cdda_retries"]:
@@ -546,16 +592,31 @@ def test_one_game(
         if wing_bench:
             issues.append("WIN31_WING_BENCHMARK")
 
+        is_game_gfx = (
+            (bw >= 640 and bh >= 480)
+            or (bw == 640 and bh == 400)
+            or (bw == 320 and bh == 200)
+        )
+        passes_visual = (
+            not boot_logo
+            and is_game_gfx
+            and (
+                (uc >= 10 and df < 0.95)
+                or (uc >= 5 and df < 0.92 and bw >= 640 and bh >= 480)  # Authentic 16-color Win3.1 classics
+                or (uc >= 16 and nbf >= 0.008 and audio["rms"] >= 200.0)  # Dark-bg intro/FMV with live audio
+            )
+        )
+
         if issues:
             res["status"] = "FAIL_HW_OR_DIALOG"
             res["reason"] = f"{bw}x{bh} {uc}c rms={audio['rms']} | " + ", ".join(issues)
-        elif ((bw >= 640 and bh >= 480) or (bw == 640 and bh == 400)) and uc >= 10 and df < 0.95:
+        elif passes_visual:
             res["status"] = "PASS_WIN3X"
             cdda_tag = f" CDDA={sum(atapi['cdda_cmds'].values())}" if atapi["cdda_cmds"] else ""
             res["reason"] = f"{bw}x{bh} {uc}c (dom {df:.2f}) rms={audio['rms']}{cdda_tag}"
         elif bw >= 640 and bh >= 480:
             res["status"] = "WARN_LOW_GFX"
-            res["reason"] = f"Win3.1 {bw}x{bh} low diversity ({uc}c, dom {df:.2f}) rms={audio['rms']}"
+            res["reason"] = f"Win3.1 {bw}x{bh} low diversity ({uc}c, dom {df:.2f}, logo={boot_logo}) rms={audio['rms']}"
         else:
             res["status"] = "FAIL_NO_WIN"
             res["reason"] = f"Stuck in {bw}x{bh} ({uc}c)"
