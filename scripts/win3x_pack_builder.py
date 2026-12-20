@@ -1214,20 +1214,36 @@ ECHO Switched to S3VSND.DRV (S3 Vision864 8514/A Hardware Accelerated).
 """
     (stage_root / "SETVIDEO.BAT").write_bytes(setvideo.replace("\n", "\r\n").encode("ascii"))
 
-    # Configure MyMenu (fullscreen 80x25 ANSI + 2.0s quick-menu delay)
+    # Always install the latest compiled MYMENU.EXE (Fullscreen Showcase + 2s floating quick menu + Tab/Y README2 swap)
+    latest_mymenu = Path("/Users/flynnsbit/Projects/MyMenu/MYMENU.EXE")
+    distro_zip = Path("/Users/flynnsbit/Projects/ExoDOSConverter/data/mister/distro.zip")
+    if latest_mymenu.is_file():
+        shutil.copy2(latest_mymenu, stage_root / "MYMENU" / "MYMENU.EXE")
+    elif distro_zip.is_file():
+        with zipfile.ZipFile(distro_zip) as dz:
+            for member in dz.namelist():
+                if member.lower() == "mymenu/mymenu.exe":
+                    (stage_root / "MYMENU" / "MYMENU.EXE").write_bytes(dz.read(member))
+                    break
+
+    # Configure MyMenu (exact T/F boolean + decimal seconds syntax parsed by MYMAIN.PAS)
     mymenu_ini = stage_root / "MYMENU" / "MYMENU.INI"
     if mymenu_ini.exists():
         ini_txt = mymenu_ini.read_text(encoding="latin1", errors="ignore")
-        if fullscreen_ansi:
-            if re.search(r"(?i)^FullscreenAnsi=", ini_txt, re.M):
-                ini_txt = re.sub(r"(?i)^FullscreenAnsi=.*$", "FullscreenAnsi=1", ini_txt, flags=re.M)
-            else:
-                ini_txt += "\r\nFullscreenAnsi=1\r\n"
-            if re.search(r"(?i)^OverlayDelay=", ini_txt, re.M):
-                ini_txt = re.sub(r"(?i)^OverlayDelay=.*$", "OverlayDelay=2000", ini_txt, flags=re.M)
-            else:
-                ini_txt += "OverlayDelay=2000\r\n"
-            mymenu_ini.write_bytes(ini_txt.replace("\r\n", "\n").replace("\n", "\r\n").encode("latin1"))
+        fs_val = "T" if fullscreen_ansi else "F"
+        if re.search(r"(?im)^\s*FULLSCREENANSI\s*=", ini_txt):
+            ini_txt = re.sub(r"(?im)^\s*FULLSCREENANSI\s*=.*$", f"FULLSCREENANSI={fs_val}", ini_txt)
+        else:
+            ini_txt += f"\r\nFULLSCREENANSI={fs_val}\r\n"
+        if re.search(r"(?im)^\s*OVERLAYDELAY\s*=", ini_txt):
+            ini_txt = re.sub(r"(?im)^\s*OVERLAYDELAY\s*=.*$", "OVERLAYDELAY=2", ini_txt)
+        else:
+            ini_txt += "OVERLAYDELAY=2\r\n"
+        if re.search(r"(?im)^\s*README\s*=", ini_txt):
+            ini_txt = re.sub(r"(?im)^\s*README\s*=.*$", "README=README.ANS", ini_txt)
+        else:
+            ini_txt += "README=README.ANS\r\n"
+        mymenu_ini.write_bytes(ini_txt.replace("\r\n", "\n").replace("\n", "\r\n").encode("latin1"))
 
 
 def build_pack(
@@ -1235,8 +1251,10 @@ def build_pack(
     pack_name: str,
     out_dir: Path,
     stage_dir: Path,
-    generate_ansi: bool = False,
+    generate_ansi: bool = True,
     resume: bool = False,
+    art_dir: Path | None = None,
+    xml_path: Path | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     cd_out_root = out_dir / "cd"
@@ -1537,17 +1555,10 @@ def build_pack(
         })
 
     prefetch_ex.shutdown(wait=True)
-    # Optional ANSI README art generation via ExoDOSConverter
+    # Full 80x25 ANSI README.ANS (TheDraw artwork + metadata bar) & README2.ANS (full metadata card)
     if generate_ansi:
-        try:
-            sys.path.insert(0, "/Users/flynnsbit/Projects/ExoDOSConverter")
-            import mistereadmeans  # type: ignore
-            # Generate crisp CP437 metadata + art ANSI cards for MyMenu
-            print("Generating MyMenu 80x25 ANSI art cards (README.ANS & README2.ANS)...", flush=True)
-            _generate_win3x_ansi_cards(stage_dir / "GAMES", manifest)
-        except Exception as exc:
-            print(f"Warning: ANSI generation fallback ({exc}); generating clean CP437 cards...", flush=True)
-            _generate_win3x_ansi_cards(stage_dir / "GAMES", manifest)
+        print("Generating MyMenu 80x25 ANSI art (README.ANS) & full metadata cards (README2.ANS)...", flush=True)
+        _generate_win3x_ansi_cards(stage_dir / "GAMES", manifest, art_dir=art_dir, xml_path=xml_path)
 
     # Calculate VHD size: staged bytes + 20% headroom (min 256 MB, aligned to 64 MB)
     total_bytes = sum(p.stat().st_size for p in stage_dir.rglob("*") if p.is_file())
@@ -1562,10 +1573,120 @@ def build_pack(
     return vhd_path
 
 
-def _generate_win3x_ansi_cards(games_dir: Path, manifest: list[dict]) -> None:
-    """Generate clean 80x25 CP437 ANSI README.ANS (art/title) & README2.ANS (metadata) for MyMenu."""
-    # Check if ExoDOSConverter ansi_studio / mistereadmeans has local TheDraw/Pillow art converter
+def _load_win3x_xml_metadata(xml_path: Path | None = None) -> dict[str, dict]:
+    """Load full LaunchBox metadata (Notes, Developer, Publisher, Players, Series, etc.) from Windows 3x.xml."""
+    import xml.etree.ElementTree as ET
+    candidates = []
+    if xml_path is not None:
+        candidates.append(xml_path)
+    candidates.extend([
+        EXO_ROOT / "Data" / "Platforms" / "Windows 3x.xml",
+        Path("/Users/flynnsbit/.gemini/antigravity/brain/a9907b87-91bb-428d-804d-1c1280cfb48a/scratch/exowin3x_work/Windows_3x.xml"),
+    ])
+    src = next((p for p in candidates if p and p.is_file()), None)
+    if src is None:
+        return {}
+    meta_map: dict[str, dict] = {}
+    root = ET.parse(src).getroot()
+    for g in root.findall("Game"):
+        title = (g.findtext("Title") or "").strip()
+        if not title:
+            continue
+        rel = (g.findtext("ReleaseDate") or "").strip()
+        year = rel[:4] if len(rel) >= 4 and rel[:4].isdigit() else ""
+        genre_raw = (g.findtext("Genre") or "").strip()
+        genres = [x.strip() for x in genre_raw.split(";") if x.strip()]
+        entry = {
+            "title": title,
+            "year": year,
+            "genres": genres,
+            "developer": (g.findtext("Developer") or "").strip(),
+            "publisher": (g.findtext("Publisher") or "").strip(),
+            "notes": (g.findtext("Notes") or "").strip(),
+            "max_players": (g.findtext("MaxPlayers") or "").strip() or "1",
+            "play_mode": (g.findtext("PlayMode") or "").strip() or "Single Player",
+            "series": (g.findtext("Series") or "").strip(),
+            "source": "eXoWin3x",
+        }
+        meta_map[title.lower()] = entry
+        norm = re.sub(r"[^a-z0-9]+", "", title.lower())
+        if norm and norm not in meta_map:
+            meta_map[norm] = entry
+    return meta_map
+
+
+def _crop_uniform_border(img_bytes: bytes) -> bytes:
+    """Auto-crop uniform desktop surrounds (e.g. Win3.1 gray border around centered game windows)."""
+    try:
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        w, h = im.size
+        if w < 160 or h < 120:
+            return img_bytes
+        px = im.load()
+        # Sample top-right corner as background surround color (avoids bottom-left ProgMan icon)
+        bg = px[w - 2, 2]
+        # Only crop if top border is predominantly uniform
+        top_same = sum(1 for x in range(0, w, 4) if abs(px[x, 2][0] - bg[0]) + abs(px[x, 2][1] - bg[1]) + abs(px[x, 2][2] - bg[2]) < 18)
+        if top_same < (w // 4) * 0.85:
+            return img_bytes
+        # Find tight bounding box of non-background pixels (ignoring bottom-left 80x90 ProgMan icon)
+        x0, y0, x1, y1 = w, h, 0, 0
+        for y in range(0, h, 2):
+            for x in range(0, w, 2):
+                if x < 90 and y > h - 100:
+                    continue
+                r, g, b = px[x, y]
+                if abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) >= 18:
+                    if x < x0: x0 = x
+                    if y < y0: y0 = y
+                    if x > x1: x1 = x
+                    if y > y1: y1 = y
+        cw, ch = x1 - x0, y1 - y0
+        if cw >= w * 0.35 and ch >= h * 0.35 and (cw < w * 0.92 or ch < h * 0.92):
+            # Also trim thin 22px Win3.1 title bar if present inside crop
+            cropped = im.crop((max(0, x0), max(0, y0), min(w, x1 + 2), min(h, y1 + 2)))
+            buf = io.BytesIO()
+            cropped.save(buf, format="PNG")
+            return buf.getvalue()
+    except Exception:
+        pass
+    return img_bytes
+
+
+def _is_dialog_or_blank_screenshot(img_bytes: bytes) -> bool:
+    """Detect blank/white/gray Win3.1 dialog screenshots so ANSI falls back to rich procedural TheDraw art."""
+    try:
+        from PIL import Image
+        import io
+        im = Image.open(io.BytesIO(img_bytes)).convert("RGB").resize((80, 48), Image.Resampling.BILINEAR)
+        px = list(im.getdata())
+        n = len(px)
+        # Count neutral bright/gray dialog pixels (low saturation, high/mid luminance)
+        neutral_light = sum(
+            1 for r, g, b in px
+            if (max(r, g, b) - min(r, g, b)) < 24 and min(r, g, b) >= 150
+        )
+        # Also count near-black blank screens (>75% pure black)
+        near_black = sum(1 for r, g, b in px if max(r, g, b) < 20)
+        return (neutral_light / n) > 0.48 or (near_black / n) > 0.78
+    except Exception:
+        return False
+
+
+def _generate_win3x_ansi_cards(
+    games_dir: Path,
+    manifest: list[dict],
+    art_dir: Path | None = None,
+    xml_path: Path | None = None,
+) -> None:
+    """Generate full 80x25 TheDraw ANSI art (README.ANS) & full LaunchBox metadata card (README2.ANS)."""
     sys.path.insert(0, "/Users/flynnsbit/Projects/ExoDOSConverter")
+    import ansi_studio  # type: ignore
+    import mistereadmeans  # type: ignore
+
+    xml_meta = _load_win3x_xml_metadata(xml_path)
     img_root = EXO_ROOT / "Images" / "Windows 3x"
     box_dirs = [
         img_root / "Box - Front",
@@ -1573,97 +1694,104 @@ def _generate_win3x_ansi_cards(games_dir: Path, manifest: list[dict]) -> None:
         img_root / "Screenshot - Gameplay",
         img_root / "Clear Logo",
     ]
-    # Pre-index available images quickly
+    if art_dir is not None and art_dir.is_dir():
+        box_dirs.insert(0, art_dir)
+
+    # Pre-index available images by stem and short83
     img_map: dict[str, Path] = {}
     for bd in box_dirs:
         if bd.is_dir():
-            for p in bd.iterdir():
+            for p in sorted(bd.iterdir()):
                 if p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg"):
                     stem = re.sub(r"-\d+$", "", p.stem).lower()
                     if stem not in img_map:
                         img_map[stem] = p
+                    # Also index by short83 suffix for verified screenshot names like 035_FTILTP.png
+                    m_short = re.match(r"^\d+_([a-z0-9_]+)$", p.stem.lower())
+                    if m_short and m_short.group(1) not in img_map:
+                        img_map[m_short.group(1)] = p
 
-    try:
-        from PIL import Image
-        has_pil = True
-    except ImportError:
-        has_pil = False
-
-    # VGA 16-color palette for fast half-block CP437 ANSI art conversion
-    PAL16 = [
-        (0,0,0), (0,0,170), (0,170,0), (0,170,170),
-        (170,0,0), (170,0,170), (170,85,0), (170,170,170),
-        (85,85,85), (85,85,255), (85,255,85), (85,255,255),
-        (255,85,85), (255,85,255), (255,255,85), (255,255,255),
-    ]
-    FG_CODES = [30,34,32,36,31,35,33,37, 90,94,92,96,91,95,93,97]
-    BG_CODES = [40,44,42,46,41,45,43,47]
-
-    def nearest16(r, g, b, max_c=16):
-        best_i, best_d = 0, 10**9
-        for i in range(max_c):
-            pr, pg, pb = PAL16[i]
-            d = (r-pr)**2 + (g-pg)**2 + (b-pb)**2
-            if d < best_d:
-                best_d, best_i = d, i
-        return best_i
-
-    def img_to_ansi80x24(img_path: Path, title: str, year: str) -> bytes:
-        im = Image.open(img_path).convert("RGB").resize((80, 48), Image.Resampling.LANCZOS)
-        px = im.load()
-        out = ["\x1b[0m\x1b[2J\x1b[H"]
-        for row in range(24):
-            prev = None
-            for col in range(80):
-                tr, tg, tb = px[col, row*2]
-                br, bg, bb = px[col, row*2 + 1]
-                fg = nearest16(tr, tg, tb, 16)
-                bgc = nearest16(br, bg, bb, 8)
-                fg_s = f"{'1;' if fg>=8 else '0;'}{30 + [0,4,2,6,1,5,3,7][fg%8]}"
-                bg_s = str(BG_CODES[bgc])
-                code = f"{fg_s};{bg_s}"
-                if code != prev:
-                    out.append(f"\x1b[{code}m")
-                    prev = code
-                out.append("\xdf")  # CP437 upper half block
-            if row < 23:
-                out.append("\r\n")
-        # Title bar on row 25
-        bar = f" {title} ({year}) — Windows 3.1 S3 Accelerated ".center(80)[:80]
-        out.append(f"\r\n\x1b[1;37;44m{bar}\x1b[0m")
-        return "".join(out).encode("latin1")
+    ai_cache_dir = ansi_studio.default_ai_cache_dir()
 
     for item in manifest:
         mdir = games_dir / item["display_dir"]
+        if not mdir.is_dir():
+            continue
         title = item["title"]
-        year = item["year"]
-        genre = item["genre"]
-        discs = item["discs"]
-        # README2.ANS: crisp metadata card
-        meta = [
-            "\x1b[0m\x1b[2J\x1b[H",
-            "\x1b[1;37;44m" + " eXoWin3x Top 100 — MiSTer z486 S3 Accelerated Pack ".center(80) + "\x1b[0m\r\n\r\n",
-            f"  \x1b[1;33mTitle:\x1b[0m    \x1b[1;37m{title}\x1b[0m\r\n",
-            f"  \x1b[1;33mYear:\x1b[0m     {year}\r\n",
-            f"  \x1b[1;33mGenre:\x1b[0m    {genre}\r\n",
-            f"  \x1b[1;33mFolder:\x1b[0m   C:\\W3X\\{item['short83']}\r\n",
-            f"  \x1b[1;33mMedia:\x1b[0m    {'CD-ROM (' + ', '.join(discs) + ')' if discs else 'Hard Disk (No CD required)'}\r\n",
-            "  \x1b[1;33mDisplay:\x1b[0m  S3 Vision864 640x480x256 (8514/A Hardware Accel)\r\n",
-            "  \x1b[1;33mAudio:\x1b[0m    Sound Blaster 16 (A220 I7 D1 H5 P330) + OPL3\r\n\r\n",
-            "  \x1b[1;36mPress ENTER to launch directly into Windows 3.1!\x1b[0m\r\n",
-        ]
-        (mdir / "README2.ANS").write_bytes("".join(meta).encode("cp437", errors="replace"))
+        short83 = (item.get("short83") or "").lower()
+        norm_title = re.sub(r"[^a-z0-9]+", "", title.lower())
+        xm = xml_meta.get(title.lower()) or xml_meta.get(norm_title) or {}
 
-        # README.ANS: 80x25 half-block ANSI art from LaunchBox cover/title image if available
+        year = xm.get("year") or item.get("year") or ""
+        genres = xm.get("genres") or [g.strip() for g in str(item.get("genre") or "").split(";") if g.strip()]
+        developer = xm.get("developer") or item.get("developer") or ""
+        publisher = xm.get("publisher") or item.get("publisher") or ""
+        notes = xm.get("notes") or item.get("notes") or f"Windows 3.1 S3 Vision864 accelerated title ({title})."
+        max_players = xm.get("max_players") or "1"
+        play_mode = xm.get("play_mode") or "Single Player"
+        series_raw = xm.get("series") or ""
+        discs = item.get("discs") or []
+        media_tag = f"CD-ROM ({len(discs)} disc)" if discs else "Hard Disk"
+        series_meta = f"{series_raw}; Windows 3.1 S3 Accel; {media_tag}".lstrip("; ")
+
+        # 1. README2.ANS: Full 80x25 structured double-border LaunchBox metadata card
+        readme2_bytes, _ = mistereadmeans.render_readme_ans(
+            title=title,
+            year=year,
+            genres=genres,
+            developer=developer,
+            publisher=publisher,
+            notes=notes,
+            source="eXoWin3x",
+            max_players=max_players,
+            play_mode=play_mode,
+            series=series_meta,
+        )
+        (mdir / "README2.ANS").write_bytes(readme2_bytes)
+
+        # 2. README.ANS: Full 80x25 ANSI showcase art + TheDraw .TDF title + bottom metadata bar
         key = re.sub(r"[:/\\*?\"<>|]", "_", title).lower()
-        img_p = img_map.get(title.lower()) or img_map.get(key)
-        if has_pil and img_p and img_p.exists():
+        img_p = img_map.get(short83) or img_map.get(title.lower()) or img_map.get(key)
+        readme1_bytes = None
+        if img_p and img_p.is_file():
             try:
-                (mdir / "README.ANS").write_bytes(img_to_ansi80x24(img_p, title, year))
-                continue
-            except Exception:
-                pass
-        shutil.copy2(mdir / "README2.ANS", mdir / "README.ANS")
+                raw_img = _crop_uniform_border(img_p.read_bytes())
+                if not _is_dialog_or_blank_screenshot(raw_img):
+                    readme1_bytes = ansi_studio.render_image_master_ansi(
+                        image_bytes=raw_img,
+                        title=title,
+                        year=year,
+                        genres=genres,
+                        developer=developer,
+                        publisher=publisher,
+                        notes=notes,
+                        max_players=max_players,
+                        play_mode=play_mode,
+                        series=series_meta,
+                        layout="full80",
+                        title_style="thedraw",
+                        box_art_path=str(img_p),
+                    )
+            except Exception as exc:
+                print(f"  [WARN] image ANSI fallback for {title}: {exc}", flush=True)
+
+        if not readme1_bytes:
+            readme1_bytes, _ = ansi_studio.render_master_ansi(
+                title=title,
+                year=year,
+                genres=genres,
+                developer=developer,
+                publisher=publisher,
+                notes=notes,
+                source="eXoWin3x",
+                max_players=max_players,
+                play_mode=play_mode,
+                series=series_meta,
+                dosname=short83,
+                ai_cache_dir=ai_cache_dir,
+            )
+
+        (mdir / "README.ANS").write_bytes(readme1_bytes)
 
 
 def main() -> int:
@@ -1672,11 +1800,23 @@ def main() -> int:
     ap.add_argument("--name", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--stage", required=True)
-    ap.add_argument("--ansi", action="store_true")
+    ap.add_argument("--ansi", action="store_true", default=True)
+    ap.add_argument("--no-ansi", dest="ansi", action="store_false")
+    ap.add_argument("--art-dir", default="")
+    ap.add_argument("--xml", default="")
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
     games = json.loads(Path(args.games_json).read_text())
-    build_pack(games, args.name, Path(args.out), Path(args.stage), generate_ansi=args.ansi, resume=args.resume)
+    build_pack(
+        games,
+        args.name,
+        Path(args.out),
+        Path(args.stage),
+        generate_ansi=args.ansi,
+        resume=args.resume,
+        art_dir=Path(args.art_dir) if args.art_dir else None,
+        xml_path=Path(args.xml) if args.xml else None,
+    )
     return 0
 
 

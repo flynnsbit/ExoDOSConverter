@@ -2254,13 +2254,16 @@ def render_image_master_ansi(
 
     ser_low = (series or "").lower()
     audio_tags = []
-    if "mt-32" in ser_low:
-        audio_tags.append("MT-32")
-    if "sound canvas" in ser_low:
-        audio_tags.append("SC-55")
-    if "gravis ultrasound" in ser_low:
-        audio_tags.append("GUS")
-    audio_tags.append("SB/AdLib")
+    if "win3" in ser_low or "s3" in ser_low:
+        audio_tags.append("Win3.1 S3/SB16")
+    else:
+        if "mt-32" in ser_low:
+            audio_tags.append("MT-32")
+        if "sound canvas" in ser_low:
+            audio_tags.append("SC-55")
+        if "gravis ultrasound" in ser_low:
+            audio_tags.append("GUS")
+        audio_tags.append("SB/AdLib")
     audio_str = "/".join(audio_tags[:2])
 
     c = AnsiCanvas(80, 25)
@@ -2489,6 +2492,10 @@ def _short_logo_title(title: str) -> str:
         if clean.lower().startswith(pfx):
             clean = clean[len(pfx):].strip()
             break
+    if ":" in clean and len(clean) > 16:
+        head = clean.split(":", 1)[0].strip()
+        if len(head) >= 4:
+            clean = head
     if clean.lower().startswith("the ") and len(clean.split()) >= 3:
         clean = clean[4:].strip()
     return clean.upper()[:26]
