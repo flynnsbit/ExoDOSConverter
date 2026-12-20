@@ -460,6 +460,7 @@ def test_one_game(
             "-device", "sb16,audiodev=aud0,irq=7,dma=1,dma16=5",
             "-device", "adlib,audiodev=aud0",
             "-device", "mister-mpu401",
+            "-device", "mister-joystick",
             "-drive", f"file={overlay},format=qcow2,if=ide,index=0,media=disk,backing.file.locking=off",
             "-drive", "if=ide,index=2,media=cdrom",
             "-boot", "c",
