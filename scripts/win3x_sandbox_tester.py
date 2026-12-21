@@ -92,10 +92,10 @@ def qmp_send_key(sock: socket.socket, qkey: str, shift: bool = False, alt: bool 
     if shift:
         keys.append({"type": "qcode", "data": "shift"})
     keys.append({"type": "qcode", "data": qkey})
-    qmp_cmd(sock, "send-key", {"keys": keys, "hold-time": 50})
+    qmp_cmd(sock, "send-key", {"keys": keys, "hold-time": 30})
 
 
-def qmp_type(sock: socket.socket, text: str, delay: float = 0.05) -> None:
+def qmp_type(sock: socket.socket, text: str, delay: float = 0.09) -> None:
     for ch in text:
         if ch in _CHAR_TO_QKEY:
             qk, sh = _CHAR_TO_QKEY[ch]
@@ -407,7 +407,8 @@ def test_one_game(
     ppm = td / "shot.ppm"
     wav_path = td / "audio.wav"
     trace_path = td / "atapi.log"
-    png_out = out_dir / f"{item['index']:03d}_{short83}.png"
+    png_pad = 4 if item["index"] >= 1000 else 3
+    png_out = out_dir / f"{item['index']:04d}_{short83}.png" if out_dir.name.endswith("_full") else out_dir / f"{item['index']:0{png_pad}d}_{short83}.png"
     png_early = td / "early.png"
 
     res: dict[str, Any] = {
@@ -465,8 +466,8 @@ def test_one_game(
             "-serial", "none",
             "-parallel", "none",
             "-drive", f"file={overlay},format=qcow2,if=ide,index=0,media=disk,backing.file.locking=off",
+            "-drive", "if=floppy,index=0,media=disk",
             "-drive", "if=ide,index=2,media=cdrom",
-            "-drive", "if=ide,index=3,media=cdrom",
             "-boot", "c",
             "-qmp", f"unix:{qmp_sock},server,nowait",
             "-trace", "ide_atapi_cmd*",
@@ -481,13 +482,26 @@ def test_one_game(
             for _ in range(14):
                 time.sleep(0.25)
                 qmp_send_key(sock, "3")
-            time.sleep(0.2)
+            time.sleep(0.25)
             qmp_send_key(sock, "ret")
-            time.sleep(3.5)
-            # Load CuteMouse just like normal WIN3X boot (required by DOS/4GW games like 101 Dalmatians!)
-            qmp_type(sock, "C:\\DRIVERS\\CUTEPACK\\CTMOUSE.EXE >NUL\n")
-            time.sleep(0.8)
-            qmp_type(sock, f"C:\\W3X\\{short83}\\START.BAT\n")
+            # Wait until MS-DOS 7.1 + XCDROM + SHSUCDX + COMMAND.COM settle at C:\>
+            # (prevents overflowing the 15-char BIOS keyboard ring buffer when booting a large VHD over SMB!)
+            time.sleep(4.0)
+            prev_bytes = b""
+            stable_cnt = 0
+            for _ in range(16):
+                qmp_cmd(sock, "screendump", {"filename": str(ppm)})
+                cur_bytes = ppm.read_bytes() if ppm.exists() else b""
+                if cur_bytes and cur_bytes == prev_bytes:
+                    stable_cnt += 1
+                    if stable_cnt >= 2:
+                        break
+                else:
+                    stable_cnt = 0
+                    prev_bytes = cur_bytes
+                time.sleep(0.8)
+            # Launch the game's pure-8.3 START.BAT (CTMOUSE is already loaded in CLEAN boot!)
+            qmp_type(sock, f"C:\\W3X\\{short83}\\START.BAT\n", delay=0.10)
         else:
             time.sleep(2.5)
             qmp_send_key(sock, "ret")
@@ -551,8 +565,8 @@ def test_one_game(
                     win_nudges += 1
                     time.sleep(2.0)
             else:
-                if not entered_win and dos_nudges < 4:
-                    qmp_send_key(sock, "1" if dos_nudges < 2 else "spc")
+                if not entered_win and dos_nudges < 10:
+                    qmp_send_key(sock, "1" if dos_nudges < 2 else ("spc" if dos_nudges % 2 == 0 else "ret"))
                     dos_nudges += 1
 
         if not png_out.exists() and png_early.exists():
@@ -656,6 +670,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=55.0)
     ap.add_argument("--filter", default="")
     ap.add_argument("--vga", default="s3-vision864", choices=["s3-vision864", "s3-trio64", "std"])
+    ap.add_argument("--resume", action="store_true", help="Resume from existing results.jsonl / report.json")
     args = ap.parse_args()
 
     pack_dir = Path(args.pack_dir)
@@ -668,29 +683,55 @@ def main() -> int:
         pat = re.compile(args.filter, re.I)
         manifest = [m for m in manifest if pat.search(m["title"]) or pat.search(m["short83"])]
 
+    jsonl_path = out_dir / "results.jsonl"
+    results_by_s83: dict[str, dict] = {}
+    if args.resume:
+        if (out_dir / "report.json").exists():
+            for r in json.loads((out_dir / "report.json").read_text()):
+                results_by_s83[r["short83"]] = r
+        if jsonl_path.exists():
+            for ln in jsonl_path.read_text(errors="replace").splitlines():
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    r = json.loads(ln)
+                    results_by_s83[r["short83"]] = r
+                except Exception:
+                    pass
+        if results_by_s83:
+            print(f"Resuming sweep: {len(results_by_s83)}/{len(manifest)} games already tested.", flush=True)
+
+    todo = [m for m in manifest if m["short83"] not in results_by_s83]
+
     use_vbe = args.vga == "std"
     direct_clean = not use_vbe
     work_root = out_dir / "_work"
     work_root.mkdir(parents=True, exist_ok=True)
     if direct_clean:
-        print(f"Using zero-copy NATIVE S3 qcow2 overlays directly over {vhd_path.name} for {len(manifest)} games...", flush=True)
+        print(f"Using zero-copy NATIVE S3 qcow2 overlays directly over {vhd_path.name} for {len(todo)} remaining games (of {len(manifest)})...", flush=True)
         backing = vhd_path
         go_map = {m["short83"]: "" for m in manifest}
     else:
-        print(f"Preparing VBE test backing for {len(manifest)} games...", flush=True)
+        print(f"Preparing VBE test backing for {len(todo)} remaining games...", flush=True)
         backing, go_map = prepare_win3x_backing(vhd_path, manifest, work_root, use_vbe=True)
 
-    results: list[dict] = []
-    with ThreadPoolExecutor(max_workers=args.workers) as ex:
-        futs = {
-            ex.submit(test_one_game, item, backing, pack_dir, go_map[item["short83"]], out_dir, args.timeout, args.vga, direct_clean): item
-            for item in manifest
-        }
-        for fut in as_completed(futs):
-            r = fut.result()
-            results.append(r)
-            print(f"  [{len(results):3d}/{len(manifest)}] {r['status']:17s} ({r['elapsed_s']:4.1f}s) {r['title']} — {r['reason']}", flush=True)
+    done_count = len(manifest) - len(todo)
+    with open(jsonl_path, "a", encoding="utf-8") as jf:
+        with ThreadPoolExecutor(max_workers=args.workers) as ex:
+            futs = {
+                ex.submit(test_one_game, item, backing, pack_dir, go_map[item["short83"]], out_dir, args.timeout, args.vga, direct_clean): item
+                for item in todo
+            }
+            for fut in as_completed(futs):
+                r = fut.result()
+                results_by_s83[r["short83"]] = r
+                done_count += 1
+                jf.write(json.dumps(r) + "\n")
+                jf.flush()
+                print(f"  [{done_count:4d}/{len(manifest)}] {r['status']:17s} ({r['elapsed_s']:4.1f}s) {r['title']} — {r['reason']}", flush=True)
 
+    results = [results_by_s83[m["short83"]] for m in manifest if m["short83"] in results_by_s83]
     results.sort(key=lambda x: x["index"])
     (out_dir / "report.json").write_text(json.dumps(results, indent=2))
     if not direct_clean:
