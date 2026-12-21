@@ -578,8 +578,8 @@ BARE_WIN_DIRECT_OVERRIDES: dict[str, list[str]] = {
     "HAUHOU": [
         "IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE H: C:\\W3X\\HAUHOU\\cd",
         "H:",
-        "CD \\HAUNTED",
-        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT H:\\HAUNTED\\MT.EXE",
+        "CD \\",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT H:\\HAUNTED.EXE",
         "C:",
         "IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE H: /D >NUL",
     ],
