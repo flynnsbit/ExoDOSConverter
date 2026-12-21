@@ -520,7 +520,12 @@ def test_one_game(
         while time.time() < deadline:
             time.sleep(2.5)
             w, h, st = qmp_screendump_png(sock, ppm, png_early)
-            is_gfx_mode = (w >= 640 and h >= 480) or (w == 640 and h == 400 and st["unique_colors"] >= 6) or (w == 320 and h == 200 and st["unique_colors"] >= 8)
+            is_gfx_mode = (
+                (w >= 640 and h >= 480)
+                or (w == 640 and h == 400 and st["unique_colors"] >= 6)
+                or (w == 640 and h == 350 and st["unique_colors"] >= 6)
+                or (w == 320 and h == 200 and st["unique_colors"] >= 8)
+            )
             if is_gfx_mode:
                 if st.get("boot_logo"):
                     # Still on Windows 3.1 VGA boot logo; wait for actual S3 desktop/game to appear
@@ -547,7 +552,7 @@ def test_one_game(
                 if st["unique_colors"] >= 24 and st["dominant_frac"] < 0.90 and not st.get("wing_benchmark"):
                     time.sleep(4.0)
                     w2, h2, st2 = qmp_screendump_png(sock, ppm, png_early)
-                    if ((w2 >= 640 and h2 >= 480) or (w2 == 640 and h2 == 400) or (w2 == 320 and h2 == 200)) and not st2.get("boot_logo"):
+                    if ((w2 >= 640 and h2 >= 480) or (w2 == 640 and h2 == 400) or (w2 == 640 and h2 == 350) or (w2 == 320 and h2 == 200)) and not st2.get("boot_logo"):
                         score2 = st2["unique_colors"] * (1.0 - min(0.99, st2["dominant_frac"]))
                         if w2 >= 800:
                             score2 += 2.0
@@ -614,6 +619,7 @@ def test_one_game(
         is_game_gfx = (
             (bw >= 640 and bh >= 480)
             or (bw == 640 and bh == 400)
+            or (bw == 640 and bh == 350)
             or (bw == 320 and bh == 200)
         )
         passes_visual = (

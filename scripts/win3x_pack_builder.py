@@ -47,7 +47,7 @@ SKIP_ROOT_FILES = frozenset({
     "command.com", "io.sys", "msdos.sys", "dosbox.conf",
 })
 MEDIA_EXTS = frozenset({".bin", ".cue", ".iso", ".img", ".ccd", ".sub", ".mds", ".mdf", ".chd"})
-TEXT_REWRITE_EXTS = frozenset({".bat", ".ini", ".cfg", ".win", ".inf", ".txt", ".cnf", ".scr", ".arg"})
+TEXT_REWRITE_EXTS = frozenset({".bat", ".ini", ".cfg", ".win", ".inf", ".txt", ".cnf", ".scr", ".arg", ".dsk"})
 # Core Win3.1 multimedia runtime DLLs/DRVs where an older game-local copy (QT 1.1 / VfW 1.0)
 # crashes with "Call to Undefined Dynalink" when paired with SYSTEM\'s QT 2.1.2 / VfW 1.1e MCI drivers.
 STALE_LOCAL_MULTIMEDIA_DLLS = frozenset({
@@ -55,6 +55,39 @@ STALE_LOCAL_MULTIMEDIA_DLLS = frozenset({
     "qtrle.qtc", "qtrpza.qtc", "qtsmc.qtc", "qtrt21.qtc", "qtjpeg.qtc",
     "qcmc.qtc", "qtvhdw.dll", "msvideo.dll", "mciavi.drv", "mciole.dll",
     "msvidc.drv", "iccvid.drv",
+})
+# Backward-compatible shared redistributables in C:\WINDOWS\SYSTEM\ that MUST upgrade when a
+# later title ships a newer/larger version (e.g. Jet 2.5 MSAJT200.DLL 1,063,680 vs Jet 2.0 995,136,
+# CTL3DV2.DLL 26,832 vs 25,808, IR32.DLL 151,744 vs 151,552).
+SYSTEM_REDIST_UPGRADE_ALLOW = frozenset({
+    "system/msajt200.dll", "system/msajt112.dll", "system/vbdb300.dll",
+    "system/ctl3dv2.dll", "system/ir32.dll",
+    "system/ole2.dll", "system/ole2disp.dll", "system/ole2nls.dll",
+    "system/ole2prox.dll", "system/storage.dll", "system/compobj.dll",
+    "system/vbrun300.dll", "system/bwcc.dll", "system/threed.vbx",
+    "system/cmdialog.vbx",
+})
+# Conflicting/rogue files that must never pollute C:\WINDOWS\SYSTEM\ or shadow SYSTEM\ from C:\WINDOWS\
+WINDOWS_BLOCKED_MERGE_FILES = frozenset({
+    "qtnotify.exe",
+    "system/qtw.ini", "system/qtvrw32.qtc", "system/qtiv32.qtc",
+    "system/qtmsvc.qtc", "system/qtyvu9.qtc", "system/fileio.dll",
+    "system/vbesvga.drv", "system/vddvbe.386", "system/vbevmdib.3gr",
+})
+# Installer scratch/temp/uninstaller junk that must never bloat C:\WINDOWS\ root
+# (16-bit apps like Director's getNthFileNameInFolder(GetWindowsDirectory()) scan C:\WINDOWS\ in O(N^2)!)
+WINDOWS_ROOT_JUNK_EXTS = frozenset({
+    ".tmp", "._mp", ".bak", ".b~k", ".bka", ".old", ".log", ".in~",
+    ".~~~", ".isu", ".scr", ".wri", ".hlp", ".ico", ".bmp", ".wav", ".mid",
+})
+WINDOWS_ROOT_JUNK_EXES = frozenset({
+    "unwise.exe", "uninst.exe", "unstall.exe", "unlink.exe", "uncandy.exe", "uncasino.exe",
+    "uncsinst.exe", "unhotw.exe", "uninpil.exe", "untonk.exe", "untsac.exe", "untsasb.exe",
+    "untsinst.exe", "uninst16.exe", "isun16.exe", "iun1401.exe", "iun1402.exe", "irunin31.exe",
+    "irsetup.exe", "st4unst.exe", "myunin.exe", "lwuninst.exe", "hppunin.exe", "pptpunin.exe",
+    "entclean.exe", "_instpgm.exe", "_setup.exe", "_msrstrt.exe", "setup1.exe", "setup132.exe",
+    "setupmsk.exe", "setuptst.exe", "winsetup.exe", "mmsetup.exe", "bgsetup.exe", "edmkgrp.exe",
+    "readme.exe", "qtnotify.exe", "_mssetup.bat", "tmpdelis.bat", "fiupd.bat",
 })
 SYSTEM_PROTECTED_ROOTS = frozenset({
     "windows", "dos", "drivers", "mymenu", "tmp", "temp", "sb16", "w3x", "games",
@@ -524,6 +557,40 @@ BARE_WIN_DIRECT_OVERRIDES: dict[str, list[str]] = {
         "CD \\W3X\\DTWB\\TDTWB",
         "C:\\WINDOWS\\WIN.COM /3 TDTWB.EXE TDTWB1.MPL",
     ],
+    "LIAMSTOR": [
+        "D:",
+        "CD \\PROGRAMS",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT D:\\PROGRAMS\\PLAY.W16",
+    ],
+    "PRINCRAB": [
+        "D:",
+        "CD \\PROGRAMS",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT D:\\PROGRAMS\\PLAY.W16",
+    ],
+    "JACKATIC": [
+        "IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE G: C:\\W3X\\JACKATIC",
+        "G:",
+        "CD \\GAMES\\KCE\\ATTIC",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT ATTIC16.EXE",
+        "C:",
+        "IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE G: /D >NUL",
+    ],
+    "HAUHOU": [
+        "IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE H: C:\\W3X\\HAUHOU\\cd",
+        "H:",
+        "CD \\HAUNTED",
+        "C:\\WINDOWS\\WIN.COM /3 RUNEXIT H:\\HAUNTED\\MT.EXE",
+        "C:",
+        "IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE H: /D >NUL",
+    ],
+    "MUPPETTR": [
+        "IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE G: C:\\W3X\\MUPPETTR",
+        "G:",
+        "CD \\ACTIVISN\\MTI\\DATA_MTI",
+        "C:\\WINDOWS\\WIN.COM /3 G:\\ACTIVISN\\MTI\\DATA_MTI\\MTPLAY16.EXE MTI1.MPL",
+        "C:",
+        "IF EXIST C:\\DOS\\SUBST.EXE C:\\DOS\\SUBST.EXE G: /D >NUL",
+    ],
     "DISJB3X": [
         "C:",
         "CD \\W3X\\DISJB3X\\GAMES\\JUNGBOOK",
@@ -659,7 +726,13 @@ def inspect_cd_iso9660(cd_dir: Path | None) -> tuple[bool, set[str], bool]:
                         name_len = buf[pos + 32]
                         raw_name = buf[pos + 33 : pos + 33 + name_len]
                         if flags & 0x04:
-                            has_assoc = True
+                            # Only flag Mac/PC hybrid collision when a PC-relevant file has an associated fork
+                            # (avoids needlessly forcing slow real-mode MSCDEX on huge 1,000-file Director dirs
+                            # like IRISAS/IRISSA where only unused Mac .AD1/.ADV forks have flags&4).
+                            if raw_name not in (b"\x00", b"\x01"):
+                                nm_a = raw_name.decode("latin1", errors="ignore").split(";")[0].lower()
+                                if nm_a.endswith((".exe", ".dll", ".dir", ".dxr", ".mov", ".avi", ".wav", ".bmp", ".ini", ".cfg", ".dat", ".rsc")):
+                                    has_assoc = True
                         if raw_name not in (b"\x00", b"\x01"):
                             nm = raw_name.decode("latin1", errors="ignore").split(";")[0].rstrip(".").lower()
                             if nm and (flags & 0x02):  # directory
@@ -892,9 +965,10 @@ def convert_dosbox_autoexec_to_bat(
     lines.append(f"IF EXIST C:\\W3X\\USE_VBE.FLG COPY /Y C:\\W3X\\{short83}\\_WININI\\SYS_VBE.INI C:\\WINDOWS\\SYSTEM.INI >NUL")
     lines.append(f"IF NOT EXIST C:\\W3X\\USE_VBE.FLG COPY /Y C:\\W3X\\{short83}\\_WININI\\SYS_S3.INI C:\\WINDOWS\\SYSTEM.INI >NUL")
     # Mac/PC hybrid CDs have ISO9660 Associated Files (FLAGS&4) that SHSUCDX misreads; swap to MSCDEX.EXE automatically!
+    # Always pass /M:36 (72 KB sector cache) so large ISO9660 directories (e.g. IRISSA 29-sector DISCOVRY/) don't thrash /M:5!
     if cd_has_assoc:
         lines.append("IF EXIST C:\\DRIVERS\\SHSUCDX.COM C:\\DRIVERS\\SHSUCDX.COM /u >NUL")
-        lines.append("IF EXIST C:\\DOS\\MSCDEX.EXE C:\\DOS\\MSCDEX.EXE /D:IDE-CD /L:D >NUL")
+        lines.append("IF EXIST C:\\DOS\\MSCDEX.EXE C:\\DOS\\MSCDEX.EXE /D:IDE-CD /L:D /M:36 >NUL")
 
     # Move into game root
     lines.append(f"CD \\W3X\\{short83}")
@@ -1386,9 +1460,20 @@ def _extract_boot_hdd_img(
                     continue
                 if len(parts) == 2 and Path(fname_low).suffix in (".dll", ".drv", ".qtc", ".vbx", ".386") and f"system/{fname_low}" in win_files_seen:
                     continue
-                if sub_low not in win_files_seen:
-                    if sub_low in ("system/vbesvga.drv", "system/vddvbe.386", "system/vbevmdib.3gr"):
-                        continue
+                if sub_low in WINDOWS_BLOCKED_MERGE_FILES:
+                    continue
+                if len(parts) == 2 and (Path(fname_low).suffix in WINDOWS_ROOT_JUNK_EXTS or fname_low.startswith("~") or fname_low in WINDOWS_ROOT_JUNK_EXES):
+                    continue
+                if len(parts) >= 2 and (parts[1].startswith("~") or parts[1].upper().startswith("_ISTMP")):
+                    continue
+                # Route per-game non-core .GRP files into C:\WINDOWS\GROUPS\ to prevent C:\WINDOWS\ root bloat
+                if len(parts) == 2 and fname_low.endswith(".grp") and fname_low not in SYSTEM_GRP_FILES:
+                    parts = [parts[0], "GROUPS", parts[1]]
+                    sub_rel = "/".join(parts[1:])
+                    sub_low = sub_rel.lower()
+                p_sz = p.stat().st_size
+                should_write = (sub_low not in win_files_seen) or (sub_low in SYSTEM_REDIST_UPGRADE_ALLOW and p_sz > win_files_seen.get(sub_low, 0))
+                if should_write:
                     dst = win_dir / Path(*parts[1:])
                     dst.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(p, dst)
@@ -1396,7 +1481,7 @@ def _extract_boot_hdd_img(
                         ddst = win_delta_dir / Path(*parts[1:])
                         ddst.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(p, ddst)
-                    win_files_seen[sub_low] = p.stat().st_size
+                    win_files_seen[sub_low] = p_sz
                 continue
             if len(parts) > 1 and top_low not in SYSTEM_PROTECTED_ROOTS:
                 game_top_dirs.add(top)
@@ -2037,9 +2122,19 @@ def build_pack(
                         # already has it (prevents old QuickTime 1.1 / CTL3DV2 / VER.DLL from shadowing SYSTEM\)!
                         if len(parts) == 2 and ext in (".dll", ".drv", ".qtc", ".vbx", ".386") and f"system/{fname_low}" in win_files_seen:
                             continue
-                        if sub_low not in win_files_seen:
-                            if sub_low in ("system/vbesvga.drv", "system/vddvbe.386", "system/vbevmdib.3gr"):
-                                continue
+                        if sub_low in WINDOWS_BLOCKED_MERGE_FILES:
+                            continue
+                        if len(parts) == 2 and (ext in WINDOWS_ROOT_JUNK_EXTS or fname_low.startswith("~") or fname_low in WINDOWS_ROOT_JUNK_EXES):
+                            continue
+                        if len(parts) >= 2 and (parts[1].startswith("~") or parts[1].upper().startswith("_ISTMP")):
+                            continue
+                        # Route per-game non-core .GRP files into C:\WINDOWS\GROUPS\ to prevent C:\WINDOWS\ root bloat
+                        if len(parts) == 2 and fname_low.endswith(".grp") and fname_low not in SYSTEM_GRP_FILES:
+                            parts = [parts[0], "GROUPS", parts[1]]
+                            sub_rel = "/".join(parts[1:])
+                            sub_low = sub_rel.lower()
+                        should_write = (sub_low not in win_files_seen) or (sub_low in SYSTEM_REDIST_UPGRADE_ALLOW and info.file_size > win_files_seen.get(sub_low, 0))
+                        if should_write:
                             data = zf.read(info)
                             dst = win_dir / Path(*parts[1:])
                             # Guard against malformed zip entries where a parent path already exists as a file
@@ -2125,6 +2220,14 @@ def build_pack(
                 if b"\x00" not in raw[:512]:
                     txt = raw.decode("latin1", errors="ignore")
                     rew = rewrite_ini_and_paths(txt, short83, game_top_dirs)
+                    if ini_p.name.upper() == "PROGMAN.INI":
+                        # Point non-core per-game .GRP entries to C:\WINDOWS\GROUPS\
+                        def _grp_sub(m: re.Match) -> str:
+                            bn = m.group(1)
+                            if bn.lower() in SYSTEM_GRP_FILES:
+                                return m.group(0)
+                            return f"C:\\WINDOWS\\GROUPS\\{bn}"
+                        rew = re.sub(r"(?i)C:\\WINDOWS\\([A-Za-z0-9_~-]+\.GRP)", _grp_sub, rew)
                     if ini_p.name.upper() == "WIN.INI":
                         rew = ensure_wing_profiles(rew)
                     else:
@@ -2132,6 +2235,11 @@ def build_pack(
                     ini_p.write_bytes(rew.encode("latin1", errors="replace"))
 
             sys_rew = rewrite_ini_and_paths(raw_system_ini, short83, game_top_dirs)
+            # When using a direct launch override (e.g. PLAY.W16 / MTPLAY16.EXE), reset custom shell=
+            # (shell=liam.exe / shell=princess.exe / shell=treasure.exe) to progman.exe so Windows doesn't
+            # launch the stub/launcher simultaneously with the direct executable.
+            if short83 in BARE_WIN_DIRECT_OVERRIDES:
+                sys_rew = re.sub(r"(?im)^\s*shell\s*=.*$", "shell=progman.exe", sys_rew)
             (winini_dir / "SYS_S3.INI").write_bytes(patch_system_ini(sys_rew, "s3", memsize_mb=memsize_mb).encode("latin1", errors="replace"))
             (winini_dir / "SYS_VBE.INI").write_bytes(patch_system_ini(sys_rew, "vbe", memsize_mb=memsize_mb).encode("latin1", errors="replace"))
 
