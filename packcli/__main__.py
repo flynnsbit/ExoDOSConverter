@@ -117,6 +117,16 @@ def main(argv=None) -> int:
         help="Deprecated: same as --audio sb",
     )
 
+    p_w3x = sub.add_parser(
+        "win3x-catalog",
+        help="Scan an eXoWin3x collection and output JSON catalog metadata",
+    )
+    p_w3x.add_argument(
+        "--collection",
+        default="",
+        help="Path to eXoWin3x root folder (optional; falls back to bundled CSV/metadata)",
+    )
+
     args = parser.parse_args(argv)
 
     if args.cmd == "doctor":
@@ -163,6 +173,10 @@ def main(argv=None) -> int:
         return run_patch_autoexec(
             args.vhd, audio=audio, target=args.target or None
         )
+    if args.cmd == "win3x-catalog":
+        from packcli.win3x import run_win3x_catalog
+
+        return run_win3x_catalog(args.collection)
     parser.print_help()
     return 2
 

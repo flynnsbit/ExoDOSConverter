@@ -116,6 +116,10 @@ def _move_finished_pack(work_dir: Path, final_ao486: Path) -> list[Path]:
 
 def build_from_recipe(recipe: PackRecipe) -> int:
     recipe = recipe.resolved()
+    if recipe.collection_type == "exowin3x":
+        from packcli.win3x import build_win3x_from_recipe
+
+        return build_win3x_from_recipe(recipe)
     root = str(converter_root())
     sys.path.insert(0, root)
 

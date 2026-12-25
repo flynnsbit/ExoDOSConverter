@@ -1411,12 +1411,32 @@ def _get_dir_file_index(directory: str) -> dict[str, str]:
     return entries
 
 
-def find_exodos_box_art(collection_root: str, title: str, catalog_title: str = "") -> str | None:
-    """Fast indexed lookup of eXoDOS Box - Front (or Title Screenshot) artwork."""
+def _resolve_images_roots(collection_root: str) -> list[str]:
+    """Return candidate LaunchBox Images/<Platform> roots (MS-DOS and/or Windows 3x)."""
     if not collection_root or not os.path.isdir(collection_root):
-        return None
-    img_root = os.path.join(collection_root, "Images", "MS-DOS")
-    if not os.path.isdir(img_root):
+        return []
+    images_base = os.path.join(collection_root, "Images")
+    if not os.path.isdir(images_base):
+        return []
+    is_win3x_col = (
+        os.path.isdir(os.path.join(collection_root, "eXo", "eXoWin3x"))
+        or os.path.isdir(os.path.join(collection_root, "eXo", "eXoWin3X"))
+        or os.path.isfile(os.path.join(collection_root, "Data", "Platforms", "Windows 3x.xml"))
+    )
+    order = (
+        ("Windows 3x", "MS-DOS") if is_win3x_col else ("MS-DOS", "Windows 3x")
+    )
+    return [
+        os.path.join(images_base, plat)
+        for plat in order
+        if os.path.isdir(os.path.join(images_base, plat))
+    ]
+
+
+def find_exodos_box_art(collection_root: str, title: str, catalog_title: str = "") -> str | None:
+    """Fast indexed lookup of eXoDOS / eXoWin3x Box - Front (or Title Screenshot) artwork."""
+    img_roots = _resolve_images_roots(collection_root)
+    if not img_roots:
         return None
 
     raw_names: list[str] = []
@@ -1443,22 +1463,25 @@ def find_exodos_box_art(collection_root: str, title: str, catalog_title: str = "
         if sn2 and sn2 not in sanitized:
             sanitized.append(sn2)
 
-    box_front = os.path.join(img_root, "Box - Front")
-    box_3d = os.path.join(img_root, "Box - 3D")
-    search_dirs = [
-        box_front,
-        os.path.join(box_front, "North America"),
-        os.path.join(box_front, "United States"),
-        os.path.join(box_front, "World"),
-        os.path.join(box_front, "Europe"),
-        os.path.join(box_front, "United Kingdom"),
-        box_3d,
-        os.path.join(box_3d, "North America"),
-        os.path.join(box_3d, "World"),
-        os.path.join(img_root, "Advertisement Flyer - Front"),
-        os.path.join(img_root, "Screenshot - Game Title"),
-        os.path.join(img_root, "Fanart - Box - Front"),
-    ]
+    search_dirs: list[str] = []
+    for img_root in img_roots:
+        box_front = os.path.join(img_root, "Box - Front")
+        box_3d = os.path.join(img_root, "Box - 3D")
+        search_dirs.extend([
+            box_front,
+            os.path.join(box_front, "North America"),
+            os.path.join(box_front, "United States"),
+            os.path.join(box_front, "World"),
+            os.path.join(box_front, "Europe"),
+            os.path.join(box_front, "United Kingdom"),
+            box_3d,
+            os.path.join(box_3d, "North America"),
+            os.path.join(box_3d, "World"),
+            os.path.join(img_root, "Advertisement Flyer - Front"),
+            os.path.join(img_root, "Screenshot - Game Title"),
+            os.path.join(img_root, "Screenshot - Gameplay"),
+            os.path.join(img_root, "Fanart - Box - Front"),
+        ])
     suffixes = ("-01.jpg", "-01.png", "-02.jpg", "-00.png", "-00.jpg", "-01.jpeg", ".jpg", ".png")
 
     for d in search_dirs:
@@ -1474,12 +1497,16 @@ def find_exodos_box_art(collection_root: str, title: str, catalog_title: str = "
 
 
 def find_exodos_clear_logo(collection_root: str, title: str, catalog_title: str = "") -> str | None:
-    """Locate the isolated transparent eXoDOS Clear Logo PNG for a game (exact box-art logo!)."""
-    if not collection_root or not os.path.isdir(collection_root):
+    """Locate the isolated transparent eXoDOS / eXoWin3x Clear Logo PNG for a game."""
+    img_roots = _resolve_images_roots(collection_root)
+    cl_roots = [
+        os.path.join(r, "Clear Logo")
+        for r in img_roots
+        if os.path.isdir(os.path.join(r, "Clear Logo"))
+    ]
+    if not cl_roots:
         return None
-    cl_root = os.path.join(collection_root, "Images", "MS-DOS", "Clear Logo")
-    if not os.path.isdir(cl_root):
-        return None
+    cl_root = cl_roots[0]
 
     raw_names: list[str] = []
     for raw in (title, catalog_title):

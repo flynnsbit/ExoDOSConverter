@@ -28,18 +28,93 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-SCRATCH = Path("/Users/flynnsbit/.gemini/antigravity/brain/a9907b87-91bb-428d-804d-1c1280cfb48a/scratch/exowin3x_work")
-DOS71_BASE = SCRATCH / "dos71_base"
-VBESVGA_DIR = SCRATCH / "vbesvga"
-EXO_ROOT = Path("/Volumes/_eXo/eXoWin3x")
+CONVERTER_ROOT = Path(__file__).resolve().parent.parent
+SCRATCH = Path(os.environ.get("EXOWIN3X_WORK_DIR") or (Path.home() / ".exodos-toolkit" / "win3x_work"))
+DOS71_BASE = Path(os.environ.get("EXOWIN3X_DOS71_BASE") or (SCRATCH / "dos71_base"))
+VBESVGA_DIR = Path(os.environ.get("EXOWIN3X_VBESVGA_DIR") or (CONVERTER_ROOT / "data" / "mister" / "vbesvga"))
+EXO_ROOT = Path(os.environ.get("EXOWIN3X_COLLECTION") or "/Volumes/_eXo/eXoWin3x")
 ZIPS_DIR = EXO_ROOT / "eXo" / "eXoWin3x"
 CONF_ROOT = EXO_ROOT / "eXo" / "eXoWin3x" / "!win3x"
+DOSASSETS_DIR: Path | None = None
 
-MTOOLS_BIN = Path("/opt/homebrew/bin")
-MFORMAT = str(MTOOLS_BIN / "mformat")
-MCOPY = str(MTOOLS_BIN / "mcopy")
-MMD = str(MTOOLS_BIN / "mmd")
-MATTRIB = str(MTOOLS_BIN / "mattrib")
+
+def _find_mtool(name: str) -> str:
+    """Resolve an mtools binary dynamically on macOS, Linux, or Windows."""
+    hit = shutil.which(name)
+    if hit:
+        return hit
+    for d in (
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+        Path.home() / ".exodos-toolkit" / "prefix" / "bin",
+        Path.home() / ".exodos-toolkit" / "bin",
+    ):
+        cand = d / (f"{name}.exe" if os.name == "nt" else name)
+        if cand.is_file():
+            return str(cand)
+    return name
+
+
+MFORMAT = _find_mtool("mformat")
+MCOPY = _find_mtool("mcopy")
+MMD = _find_mtool("mmd")
+MATTRIB = _find_mtool("mattrib")
+
+
+def _refresh_mtools() -> None:
+    global MFORMAT, MCOPY, MMD, MATTRIB
+    MFORMAT = _find_mtool("mformat")
+    MCOPY = _find_mtool("mcopy")
+    MMD = _find_mtool("mmd")
+    MATTRIB = _find_mtool("mattrib")
+
+
+def _resolve_win3x_subdirs(root: Path) -> tuple[Path, Path, Path]:
+    """Normalize an eXoWin3x root (handles root, eXo/, or eXo/eXoWin3x/)."""
+    p = root.expanduser()
+    for sub_name in ("eXoWin3x", "eXoWin3X"):
+        if (p / "eXo" / sub_name).is_dir():
+            zdir = p / "eXo" / sub_name
+            return p, zdir, zdir / "!win3x"
+    if (p / "!win3x").is_dir():
+        grand = p.parent.parent if p.parent.name.lower() == "exo" else p
+        return grand, p, p / "!win3x"
+    if p.name.lower() == "exo":
+        for sub_name in ("eXoWin3x", "eXoWin3X"):
+            if (p / sub_name).is_dir():
+                zdir = p / sub_name
+                return p.parent, zdir, zdir / "!win3x"
+    zdir = p / "eXo" / "eXoWin3x"
+    return p, zdir, zdir / "!win3x"
+
+
+def configure_paths(
+    *,
+    collection: Path | str | None = None,
+    dos_base: Path | str | None = None,
+    vbesvga_dir: Path | str | None = None,
+    dosassets: Path | str | None = None,
+) -> None:
+    """Configure runtime collection, DOS 7.1 base, and mtools paths portably."""
+    global EXO_ROOT, ZIPS_DIR, CONF_ROOT, DOS71_BASE, VBESVGA_DIR, DOSASSETS_DIR
+    _refresh_mtools()
+    if collection:
+        EXO_ROOT, ZIPS_DIR, CONF_ROOT = _resolve_win3x_subdirs(Path(collection))
+    if dos_base:
+        DOS71_BASE = Path(dos_base).expanduser()
+    if vbesvga_dir:
+        VBESVGA_DIR = Path(vbesvga_dir).expanduser()
+    elif not VBESVGA_DIR.is_dir():
+        for cand in (
+            CONVERTER_ROOT / "data" / "mister" / "vbesvga",
+            SCRATCH / "vbesvga",
+            Path("/Users/flynnsbit/.gemini/antigravity/brain/a9907b87-91bb-428d-804d-1c1280cfb48a/scratch/exowin3x_work/vbesvga"),
+        ):
+            if cand.is_dir():
+                VBESVGA_DIR = cand
+                break
+    if dosassets:
+        DOSASSETS_DIR = Path(dosassets).expanduser()
 
 SKIP_TOP_DIRS = frozenset({"windows", "sb16", "drivers"})
 SKIP_ROOT_FILES = frozenset({
@@ -1556,7 +1631,11 @@ def create_fat32_vhd(vhd_path: Path, size_mb: int, stage_root: Path, label: str 
         f.write(make_vhd_footer(raw_size))
 
 
-def write_boot_files(stage_root: Path, fullscreen_ansi: bool = True) -> None:
+def write_boot_files(
+    stage_root: Path,
+    fullscreen_ansi: bool = True,
+    overlay_delay: float = 2.0,
+) -> None:
     """Install MS-DOS 7.1 + CONFIG.SYS + AUTOEXEC.BAT + SETVIDEO.BAT + MyMenu."""
     # Copy base DOS/DRIVERS/MYMENU/IO.SYS/MSDOS.SYS/COMMAND.COM
     for item in (DOS71_BASE / "root").iterdir():
@@ -1571,19 +1650,34 @@ def write_boot_files(stage_root: Path, fullscreen_ansi: bool = True) -> None:
     (stage_root / "TMP").mkdir(exist_ok=True)
     (stage_root / "GAMES").mkdir(exist_ok=True)
     (stage_root / "W3X").mkdir(exist_ok=True)
+    (stage_root / "DOS").mkdir(exist_ok=True)
+    (stage_root / "DRIVERS").mkdir(exist_ok=True)
+    (stage_root / "MYMENU").mkdir(exist_ok=True)
+
     # Install real 16-bit FreeDOS CHOICE.EXE (standard MS-DOS CHOICE /C:123 /N /T:1,5 syntax — NOT JChoice!)
-    fd_choice = Path("/Users/flynnsbit/Projects/exodos-toolkit/macos/ExoDOSToolkit/dist/dmg-staging/eXoDOS Toolkit.app/Contents/Resources/dosassets/freedos/FDOS/BIN/CHOICE.EXE")
-    if not fd_choice.exists():
-        fd_choice = Path("/Users/flynnsbit/Projects/dosforge/dosassets/freedos/FDOS/BIN/CHOICE.EXE")
-    if fd_choice.exists():
-        shutil.copy2(fd_choice, stage_root / "DOS" / "CHOICE.EXE")
-    subst_exe = Path("/Users/flynnsbit/Projects/ExoDOSConverter/data/native/hw/SUBST.EXE")
-    if subst_exe.exists():
+    choice_candidates: list[Path] = []
+    if DOSASSETS_DIR is not None:
+        choice_candidates.append(DOSASSETS_DIR / "freedos" / "FDOS" / "BIN" / "CHOICE.EXE")
+    choice_candidates.extend([
+        CONVERTER_ROOT.parent / "dosassets" / "freedos" / "FDOS" / "BIN" / "CHOICE.EXE",
+        CONVERTER_ROOT.parent / "dosforge" / "dosassets" / "freedos" / "FDOS" / "BIN" / "CHOICE.EXE",
+        Path.home() / ".exodos-toolkit" / "dosassets" / "freedos" / "FDOS" / "BIN" / "CHOICE.EXE",
+        Path.home() / "Projects" / "dosforge" / "dosassets" / "freedos" / "FDOS" / "BIN" / "CHOICE.EXE",
+    ])
+    for fd_choice in choice_candidates:
+        if fd_choice.is_file():
+            shutil.copy2(fd_choice, stage_root / "DOS" / "CHOICE.EXE")
+            break
+    subst_exe = CONVERTER_ROOT / "data" / "native" / "hw" / "SUBST.EXE"
+    if subst_exe.is_file():
         shutil.copy2(subst_exe, stage_root / "DOS" / "SUBST.EXE")
-    # Ensure MYMENU/UTILS/IMGTRY.BAT uses bracket syntax so quoted CD paths with spaces work cleanly
+    # Ensure IMGTRY.BAT uses bracket syntax so quoted CD paths with spaces work cleanly
+    imgtry_src = CONVERTER_ROOT / "data" / "mister" / "IMGTRY.BAT"
+    if imgtry_src.is_file():
+        shutil.copy2(imgtry_src, stage_root / "DRIVERS" / "IMGTRY.BAT")
     drv_imgtry = stage_root / "DRIVERS" / "IMGTRY.BAT"
     mm_imgtry = stage_root / "MYMENU" / "utils" / "IMGTRY.BAT"
-    if drv_imgtry.exists() and mm_imgtry.exists():
+    if drv_imgtry.exists() and mm_imgtry.parent.is_dir():
         shutil.copy2(drv_imgtry, mm_imgtry)
 
     # Ensure MSDOS.SYS boots DOS cleanly (BootGUI=0)
@@ -1689,9 +1783,9 @@ ECHO Switched to S3VSND.DRV (S3 Vision864 8514/A Hardware Accelerated).
 """
     (stage_root / "SETVIDEO.BAT").write_bytes(setvideo.replace("\n", "\r\n").encode("ascii"))
 
-    # Always install the latest compiled MYMENU.EXE (Fullscreen Showcase + 2s floating quick menu + Tab/Y README2 swap)
-    latest_mymenu = Path("/Users/flynnsbit/Projects/MyMenu/MYMENU.EXE")
-    distro_zip = Path("/Users/flynnsbit/Projects/ExoDOSConverter/data/mister/distro.zip")
+    # Always install the latest compiled MYMENU.EXE (Fullscreen Showcase + floating quick menu + Tab/Y README2 swap)
+    latest_mymenu = CONVERTER_ROOT.parent / "MyMenu" / "MYMENU.EXE"
+    distro_zip = CONVERTER_ROOT / "data" / "mister" / "distro.zip"
     if latest_mymenu.is_file():
         shutil.copy2(latest_mymenu, stage_root / "MYMENU" / "MYMENU.EXE")
     elif distro_zip.is_file():
@@ -1706,14 +1800,15 @@ ECHO Switched to S3VSND.DRV (S3 Vision864 8514/A Hardware Accelerated).
     if mymenu_ini.exists():
         ini_txt = mymenu_ini.read_text(encoding="latin1", errors="ignore")
         fs_val = "T" if fullscreen_ansi else "F"
+        delay_str = f"{max(0.5, float(overlay_delay or 2.0)):g}"
         if re.search(r"(?im)^\s*FULLSCREENANSI\s*=", ini_txt):
             ini_txt = re.sub(r"(?im)^\s*FULLSCREENANSI\s*=.*$", f"FULLSCREENANSI={fs_val}", ini_txt)
         else:
             ini_txt += f"\r\nFULLSCREENANSI={fs_val}\r\n"
         if re.search(r"(?im)^\s*OVERLAYDELAY\s*=", ini_txt):
-            ini_txt = re.sub(r"(?im)^\s*OVERLAYDELAY\s*=.*$", "OVERLAYDELAY=2", ini_txt)
+            ini_txt = re.sub(r"(?im)^\s*OVERLAYDELAY\s*=.*$", f"OVERLAYDELAY={delay_str}", ini_txt)
         else:
-            ini_txt += "OVERLAYDELAY=2\r\n"
+            ini_txt += f"OVERLAYDELAY={delay_str}\r\n"
         if re.search(r"(?im)^\s*README\s*=", ini_txt):
             ini_txt = re.sub(r"(?im)^\s*README\s*=.*$", "README=README.ANS", ini_txt)
         else:
@@ -1734,7 +1829,11 @@ def build_pack(
     sb16_seed: Path | None = None,
     stream_vhd_mb: int = 0,
     batch_size: int = 40,
+    fullscreen_ansi: bool = False,
+    overlay_delay: float = 2.0,
+    preview_style: str = "art",
 ) -> Path:
+    _refresh_mtools()
     out_dir.mkdir(parents=True, exist_ok=True)
     cd_out_root = out_dir / "cd"
     cd_out_root.mkdir(parents=True, exist_ok=True)
@@ -1768,7 +1867,7 @@ def build_pack(
                 vf.truncate(raw_sz)
         print(f"Resuming streaming VHD build: {len(done_short83)}/{len(games)} titles already committed to {vhd_path.name}", flush=True)
     else:
-        write_boot_files(stage_dir, fullscreen_ansi=True)
+        write_boot_files(stage_dir, fullscreen_ansi=fullscreen_ansi, overlay_delay=overlay_delay)
         # Seed verified golden C:\WINDOWS\ and C:\SB16\ so Win32s 1.30c / OLE 2.03 / S3 / VFW / QT are never downgraded
         if win_seed is not None and win_seed.is_dir():
             shutil.copytree(win_seed, win_dir, dirs_exist_ok=True)
@@ -1776,8 +1875,11 @@ def build_pack(
             shutil.copytree(sb16_seed, sb16_dir, dirs_exist_ok=True)
         win_sys = win_dir / "SYSTEM"
         win_sys.mkdir(parents=True, exist_ok=True)
-        for fn in ("VBESVGA.DRV", "VDDVBE.386", "VBEVMDIB.3GR"):
-            shutil.copy2(VBESVGA_DIR / fn, win_sys / fn)
+        if VBESVGA_DIR.is_dir():
+            for fn in ("VBESVGA.DRV", "VDDVBE.386", "VBEVMDIB.3GR"):
+                src_vbe = VBESVGA_DIR / fn
+                if src_vbe.is_file():
+                    shutil.copy2(src_vbe, win_sys / fn)
         # Pin S3VSND.DRV and VBESVGA.DRV mtimes to 2026-12-18 (MS-DOS FAT date 0x5D92)
         # so Microsoft WING.DLL's FAT-date driver hash ALWAYS matches WING_PRECALC_ENTRIES
         # regardless of what calendar day a pack is built!
@@ -1822,8 +1924,8 @@ def build_pack(
         if dst.exists() and dst.stat().st_size == src.stat().st_size:
             return dst
         tmp = dst.with_suffix(".part")
-        subprocess.check_call(["cp", str(src), str(tmp)])
-        tmp.rename(dst)
+        shutil.copyfile(src, tmp)
+        tmp.replace(dst)
         return dst
 
     # Preload ANSI metadata & image index once for fast per-batch generation
@@ -1899,7 +2001,7 @@ def build_pack(
             return
         if batch_manifest:
             if generate_ansi and ansi_ctx is not None:
-                _generate_win3x_ansi_cards(stage_dir / "GAMES", batch_manifest, art_dir=art_dir, xml_path=xml_path, ctx=ansi_ctx)
+                _generate_win3x_ansi_cards(stage_dir / "GAMES", batch_manifest, art_dir=art_dir, xml_path=xml_path, ctx=ansi_ctx, preview_style=preview_style)
             # Ensure previous mcopy finished before launching the next one (strictly 1 VHD writer!)
             if pending_flush_fut is not None:
                 pending_flush_fut.result()
@@ -2313,9 +2415,22 @@ def build_pack(
         print(f"Finalizing streaming FAT32 VHD FSInfo + Connectix footer -> {vhd_path} ...", flush=True)
         finalize_streaming_fat32_vhd(vhd_path, stream_vhd_mb)
     else:
+        # Patch WIN386.EXE against MS-DOS 7.1 FAT32 exit directory-corruption bug if unpatched
+        for win386_cand in (win_dir / "SYSTEM" / "WIN386.EXE", win_dir / "system" / "win386.exe"):
+            if win386_cand.is_file():
+                w386 = win386_cand.read_bytes()
+                if b"\x66\xC7\x46\x49\xFF\xFF" in w386:
+                    win386_cand.write_bytes(w386.replace(b"\x66\xC7\x46\x49\xFF\xFF", b"\x6A\xFF\x8F\x46\x49\x90"))
+                break
+        # Pin S3VSND.DRV / VBESVGA.DRV mtimes after game staging as well for WING.DLL hash stability
+        wing_epoch = 1797616800
+        for drv_name in ("S3VSND.DRV", "VBESVGA.DRV"):
+            dp = win_dir / "SYSTEM" / drv_name
+            if dp.is_file():
+                os.utime(dp, (wing_epoch, wing_epoch))
         if generate_ansi:
             print("Generating MyMenu 80x25 ANSI art (README.ANS) & full metadata cards (README2.ANS)...", flush=True)
-            _generate_win3x_ansi_cards(stage_dir / "GAMES", manifest, art_dir=art_dir, xml_path=xml_path, ctx=ansi_ctx)
+            _generate_win3x_ansi_cards(stage_dir / "GAMES", manifest, art_dir=art_dir, xml_path=xml_path, ctx=ansi_ctx, preview_style=preview_style)
         total_bytes = sum(p.stat().st_size for p in stage_dir.rglob("*") if p.is_file())
         need_mb = max(256, int((total_bytes * 1.25) / (1024 * 1024)) + 96)
         size_mb = ((need_mb + 63) // 64) * 64
@@ -2335,7 +2450,7 @@ def _load_win3x_xml_metadata(xml_path: Path | None = None) -> dict[str, dict]:
         candidates.append(xml_path)
     candidates.extend([
         EXO_ROOT / "Data" / "Platforms" / "Windows 3x.xml",
-        Path("/Users/flynnsbit/.gemini/antigravity/brain/a9907b87-91bb-428d-804d-1c1280cfb48a/scratch/exowin3x_work/Windows_3x.xml"),
+        EXO_ROOT / "xml" / "all" / "Windows 3x.xml",
     ])
     src = next((p for p in candidates if p and p.is_file()), None)
     if src is None:
@@ -2431,7 +2546,9 @@ def _is_dialog_or_blank_screenshot(img_bytes: bytes) -> bool:
 
 def _init_win3x_ansi_context(art_dir: Path | None = None, xml_path: Path | None = None) -> dict:
     """Pre-load LaunchBox XML metadata & box-art/screenshot index once for fast batch ANSI rendering."""
-    sys.path.insert(0, "/Users/flynnsbit/Projects/ExoDOSConverter")
+    conv_str = str(CONVERTER_ROOT)
+    if conv_str not in sys.path:
+        sys.path.insert(0, conv_str)
     import ansi_studio  # type: ignore
     import mistereadmeans  # type: ignore
 
@@ -2473,8 +2590,9 @@ def _generate_win3x_ansi_cards(
     art_dir: Path | None = None,
     xml_path: Path | None = None,
     ctx: dict | None = None,
+    preview_style: str = "art",
 ) -> None:
-    """Generate full 80x25 TheDraw ANSI art (README.ANS) & full LaunchBox metadata card (README2.ANS)."""
+    """Generate full 80x25 TheDraw ANSI art & LaunchBox metadata card (README.ANS / README2.ANS)."""
     if ctx is None:
         ctx = _init_win3x_ansi_context(art_dir=art_dir, xml_path=xml_path)
     ansi_studio = ctx["ansi_studio"]
@@ -2561,7 +2679,13 @@ def _generate_win3x_ansi_cards(
                 ai_cache_dir=ai_cache_dir,
             )
 
-        (mdir / "README.ANS").write_bytes(readme1_bytes)
+        # Write README.ANS / README2.ANS according to user preview style preference
+        if str(preview_style or "art").strip().lower() == "metadata":
+            (mdir / "README.ANS").write_bytes(readme2_bytes)
+            (mdir / "README2.ANS").write_bytes(readme1_bytes)
+        else:
+            (mdir / "README.ANS").write_bytes(readme1_bytes)
+            (mdir / "README2.ANS").write_bytes(readme2_bytes)
 
 
 def main() -> int:
@@ -2570,8 +2694,16 @@ def main() -> int:
     ap.add_argument("--name", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--stage", required=True)
+    ap.add_argument("--collection", default="", help="eXoWin3x collection root folder")
+    ap.add_argument("--dos-base", default="", help="DOS 7.1 W3XSTART base directory (mbr.bin, vbr0.bin, vbr2.bin, root/)")
+    ap.add_argument("--vbesvga-dir", default="", help="Optional VBESVGA driver directory")
+    ap.add_argument("--dosassets", default="", help="Optional dosassets directory for FreeDOS CHOICE.EXE")
     ap.add_argument("--ansi", action="store_true", default=True)
     ap.add_argument("--no-ansi", dest="ansi", action="store_false")
+    ap.add_argument("--fullscreen-ansi", action="store_true", default=False)
+    ap.add_argument("--no-fullscreen-ansi", dest="fullscreen_ansi", action="store_false")
+    ap.add_argument("--overlay-delay", type=float, default=2.0)
+    ap.add_argument("--preview-style", choices=("art", "metadata"), default="art")
     ap.add_argument("--art-dir", default="")
     ap.add_argument("--xml", default="")
     ap.add_argument("--win-seed", default="")
@@ -2580,6 +2712,12 @@ def main() -> int:
     ap.add_argument("--batch-size", type=int, default=40)
     ap.add_argument("--resume", action="store_true")
     args = ap.parse_args()
+    configure_paths(
+        collection=args.collection or None,
+        dos_base=args.dos_base or None,
+        vbesvga_dir=args.vbesvga_dir or None,
+        dosassets=args.dosassets or None,
+    )
     games = json.loads(Path(args.games_json).read_text())
     build_pack(
         games,
@@ -2594,6 +2732,9 @@ def main() -> int:
         sb16_seed=Path(args.sb16_seed) if args.sb16_seed else None,
         stream_vhd_mb=args.stream_vhd_mb,
         batch_size=args.batch_size,
+        fullscreen_ansi=args.fullscreen_ansi,
+        overlay_delay=args.overlay_delay,
+        preview_style=args.preview_style,
     )
     return 0
 

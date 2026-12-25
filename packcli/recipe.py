@@ -24,6 +24,7 @@ class PackRecipe:
     name: str
     games: List[str]
     collection: str = ""
+    collection_type: str = "exodos"  # exodos | exowin3x
     output: str = ""
     dosassets: str = ""
     launcher: str = "mymenu"
@@ -46,12 +47,17 @@ class PackRecipe:
     # None keeps the historical 64 MiB save buffer. 10 means add 10% of
     # the staged game bytes on top of that.
     save_buffer_percent: Optional[int] = None
+    # eXoWin3x optional streaming FAT32 VHD size (0 = auto-size standard VHD) and resume flag
+    win3x_stream_vhd_mb: int = 0
+    win3x_resume: bool = False
 
     def resolved(self) -> "PackRecipe":
+        col_type = _normalize_collection_type(self.collection_type)
         r = PackRecipe(
-            name=self.name.strip() or "MisterPack",
+            name=self.name.strip() or ("Win3xPack" if col_type == "exowin3x" else "MisterPack"),
             games=list(self.games),
             collection=expand_path(self.collection or default_collection()),
+            collection_type=col_type,
             output=expand_path(self.output or default_output()),
             dosassets=expand_path(self.dosassets or default_dosassets()),
             launcher=self.launcher or "mymenu",
@@ -69,6 +75,8 @@ class PackRecipe:
             fullscreen_ansi=bool(self.fullscreen_ansi),
             overlay_delay=_normalize_overlay_delay(self.overlay_delay),
             save_buffer_percent=self.save_buffer_percent,
+            win3x_stream_vhd_mb=max(0, int(self.win3x_stream_vhd_mb or 0)),
+            win3x_resume=bool(self.win3x_resume),
         )
         # Always stage both trees for portability across hardware.
         r.include_ultrasnd = True
@@ -105,6 +113,22 @@ def _normalize_overlay_delay(val: Any) -> float:
     if parsed <= 0:
         return 1.5
     return max(0.5, round(parsed, 2))
+
+
+def _normalize_collection_type(val: Any) -> str:
+    s = str(val or "exodos").strip().lower()
+    if s in ("exowin3x", "win3x", "windows3x", "windows_3x", "windows 3x"):
+        return "exowin3x"
+    return "exodos"
+
+
+def _as_nonneg_int(val: Any) -> int:
+    if val is None or val == "":
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _normalize_preview_style(val: Any) -> str:
@@ -155,6 +179,9 @@ def load_recipe(path: str | Path) -> PackRecipe:
         name=str(data.get("name") or path.stem),
         games=games,
         collection=str(data.get("collection") or ""),
+        collection_type=_normalize_collection_type(
+            data.get("collection_type") or opts.get("collection_type") or "exodos"
+        ),
         output=str(data.get("output") or ""),
         dosassets=str(data.get("dosassets") or opts.get("dosassets") or ""),
         launcher=str(opts.get("launcher") or data.get("launcher") or "mymenu"),
@@ -188,5 +215,11 @@ def load_recipe(path: str | Path) -> PackRecipe:
         ),
         save_buffer_percent=_as_optional_percent(
             opts.get("save_buffer_percent", data.get("save_buffer_percent"))
+        ),
+        win3x_stream_vhd_mb=_as_nonneg_int(
+            opts.get("win3x_stream_vhd_mb", data.get("win3x_stream_vhd_mb", 0))
+        ),
+        win3x_resume=_as_bool(
+            opts.get("win3x_resume", data.get("win3x_resume")), False
         ),
     ).resolved()

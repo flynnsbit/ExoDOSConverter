@@ -1056,12 +1056,34 @@ def write_readme_ans(
         return False
 
 
-def _fast_lookup_xml_game(collection_dir: str, title: str, catalog_name: str = "") -> dict | None:
-    """Fast (~20ms) lookup of one <Game> element in MS-DOS.xml without parsing the full DOM."""
+def _resolve_platform_xml(collection_dir: str, platform: str = "auto") -> str | None:
+    """Resolve LaunchBox platform XML (MS-DOS.xml or Windows 3x.xml) inside collection_dir."""
     if not collection_dir:
         return None
-    xml_path = os.path.join(collection_dir, "Data", "Platforms", "MS-DOS.xml")
-    if not os.path.isfile(xml_path):
+    plat = (platform or "auto").strip().lower()
+    win3x_xml = os.path.join(collection_dir, "Data", "Platforms", "Windows 3x.xml")
+    dos_xml = os.path.join(collection_dir, "Data", "Platforms", "MS-DOS.xml")
+    if plat in ("win3x", "exowin3x", "windows3x", "windows 3x"):
+        order = (win3x_xml, dos_xml)
+    elif plat in ("dos", "exodos", "msdos", "ms-dos"):
+        order = (dos_xml, win3x_xml)
+    else:
+        is_w3x = os.path.isdir(os.path.join(collection_dir, "eXo", "eXoWin3x")) or os.path.isdir(
+            os.path.join(collection_dir, "eXo", "eXoWin3X")
+        )
+        order = (win3x_xml, dos_xml) if is_w3x else (dos_xml, win3x_xml)
+    for cand in order:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _fast_lookup_xml_game(
+    collection_dir: str, title: str, catalog_name: str = "", platform: str = "auto"
+) -> dict | None:
+    """Fast (~20ms) lookup of one <Game> element in MS-DOS.xml or Windows 3x.xml without parsing the full DOM."""
+    xml_path = _resolve_platform_xml(collection_dir, platform=platform)
+    if not xml_path:
         return None
 
     import xml.etree.ElementTree as ET
@@ -1127,17 +1149,15 @@ def _fast_lookup_xml_game(collection_dir: str, title: str, catalog_name: str = "
     }
 
 
-def _load_xml_index(collection_dir: str) -> dict[str, dict[str, dict]]:
-    """Parse MS-DOS.xml ONCE via streaming iterparse into O(1) lookup indices.
+def _load_xml_index(collection_dir: str, platform: str = "auto") -> dict[str, dict[str, dict]]:
+    """Parse MS-DOS.xml or Windows 3x.xml ONCE via streaming iterparse into O(1) lookup indices.
 
     Returns ``{"by_title": {...}, "by_dosname": {...}, "by_bat": {...}}``.
     Eliminates re-reading the ~40 MB XML file per game during batch AI runs.
     """
     empty: dict[str, dict[str, dict]] = {"by_title": {}, "by_dosname": {}, "by_bat": {}}
-    if not collection_dir:
-        return empty
-    xml_path = os.path.join(collection_dir, "Data", "Platforms", "MS-DOS.xml")
-    if not os.path.isfile(xml_path):
+    xml_path = _resolve_platform_xml(collection_dir, platform=platform)
+    if not xml_path:
         return empty
 
     import xml.etree.ElementTree as ET
@@ -1237,8 +1257,8 @@ def _run_batch_ai(args) -> int:
     cdir = args.ai_cache_dir or ansi_studio.default_ai_cache_dir()
     os.makedirs(cdir, exist_ok=True)
 
-    # Parse MS-DOS.xml and load TheDraw fonts ONCE for the whole batch!
-    xml_index = _load_xml_index(args.collection)
+    # Parse platform XML and load TheDraw fonts ONCE for the whole batch!
+    xml_index = _load_xml_index(args.collection, platform=getattr(args, "platform", "auto"))
     ansi_studio.load_tdf_fonts()
 
     prov = (args.ai_provider or "gemini").strip().lower()
@@ -1403,7 +1423,8 @@ def _cli_main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Render MyMenu README.ANS preview JSON")
     parser.add_argument("--title", default="", help="Game display title (e.g. 'DOOM (1993)')")
     parser.add_argument("--dosname", default="", help="Optional DOS short folder name")
-    parser.add_argument("--collection", default="", help="Optional eXoDOS root for full MS-DOS.xml metadata")
+    parser.add_argument("--collection", default="", help="Optional eXoDOS or eXoWin3x root for full LaunchBox XML metadata")
+    parser.add_argument("--platform", default="auto", help="auto | dos | win3x")
     parser.add_argument("--year", default="", help="Fallback release year")
     parser.add_argument("--genres", default="", help="Fallback comma/semicolon-separated genres")
     parser.add_argument("--ai-enhance", action="store_true", help="Invoke AI Master ANSI Artist and cache result")
@@ -1424,22 +1445,27 @@ def _cli_main(argv=None) -> int:
     if not args.title:
         parser.error("--title is required unless --batch-file is specified")
 
-    xml_info = _fast_lookup_xml_game(args.collection, args.title, args.title)
+    xml_info = _fast_lookup_xml_game(args.collection, args.title, args.title, platform=args.platform)
     from_xml = xml_info is not None
     if xml_info is None:
         clean_t = re.sub(r"\s*\(\d{4}\)\s*$", "", args.title).strip() or args.title
         g_list = [g.strip() for g in re.split(r"[;,]", args.genres) if g.strip()]
+        is_w3x = str(args.platform or "").strip().lower() in ("win3x", "exowin3x")
         xml_info = {
             "title": clean_t,
             "year": args.year or None,
             "genres": g_list,
             "developer": None,
             "publisher": None,
-            "notes": "Mount your eXoDOS collection folder to load full game description, developer, publisher, and audio specs.",
-            "source": "Commercial",
+            "notes": (
+                "Mount your eXoWin3x collection folder to load full Windows 3.1 game description, developer, publisher, and box art."
+                if is_w3x
+                else "Mount your eXoDOS collection folder to load full game description, developer, publisher, and audio specs."
+            ),
+            "source": "eXoWin3x" if is_w3x else "Commercial",
             "max_players": "1",
             "play_mode": "Single Player",
-            "series": None,
+            "series": "Windows 3.1 S3 Accel" if is_w3x else None,
         }
 
     cdir = args.ai_cache_dir or ansi_studio.default_ai_cache_dir()
