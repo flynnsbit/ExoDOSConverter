@@ -50,9 +50,16 @@ class PackRecipe:
     # eXoWin3x optional streaming FAT32 VHD size (0 = auto-size standard VHD) and resume flag
     win3x_stream_vhd_mb: int = 0
     win3x_resume: bool = False
+    # Output format: "vhd" (bootable VHD pack) | "direct_zip" (untouched MiSTer Direct-ZIP SD curator)
+    output_format: str = "vhd"
+    direct_zip_cache_gb: int = 32
+    direct_zip_configure_ini: bool = True
+    direct_zip_skip_existing: bool = True
+    direct_zip_prune: bool = False
 
     def resolved(self) -> "PackRecipe":
         col_type = _normalize_collection_type(self.collection_type)
+        out_fmt = _normalize_output_format(self.output_format)
         r = PackRecipe(
             name=self.name.strip() or ("Win3xPack" if col_type == "exowin3x" else "MisterPack"),
             games=list(self.games),
@@ -77,6 +84,11 @@ class PackRecipe:
             save_buffer_percent=self.save_buffer_percent,
             win3x_stream_vhd_mb=max(0, int(self.win3x_stream_vhd_mb or 0)),
             win3x_resume=bool(self.win3x_resume),
+            output_format=out_fmt,
+            direct_zip_cache_gb=max(4, int(self.direct_zip_cache_gb or 32)),
+            direct_zip_configure_ini=bool(self.direct_zip_configure_ini),
+            direct_zip_skip_existing=bool(self.direct_zip_skip_existing),
+            direct_zip_prune=bool(self.direct_zip_prune),
         )
         # Always stage both trees for portability across hardware.
         r.include_ultrasnd = True
@@ -120,6 +132,13 @@ def _normalize_collection_type(val: Any) -> str:
     if s in ("exowin3x", "win3x", "windows3x", "windows_3x", "windows 3x"):
         return "exowin3x"
     return "exodos"
+
+
+def _normalize_output_format(val: Any) -> str:
+    s = str(val or "vhd").strip().lower()
+    if s in ("direct_zip", "direct-zip", "directzip", "zip", "sd_zip", "sd-zip"):
+        return "direct_zip"
+    return "vhd"
 
 
 def _as_nonneg_int(val: Any) -> int:
@@ -221,5 +240,24 @@ def load_recipe(path: str | Path) -> PackRecipe:
         ),
         win3x_resume=_as_bool(
             opts.get("win3x_resume", data.get("win3x_resume")), False
+        ),
+        output_format=_normalize_output_format(
+            opts.get("output_format", data.get("output_format", "vhd"))
+        ),
+        direct_zip_cache_gb=_as_nonneg_int(
+            opts.get("direct_zip_cache_gb", data.get("direct_zip_cache_gb", 32))
+        )
+        or 32,
+        direct_zip_configure_ini=_as_bool(
+            opts.get("direct_zip_configure_ini", data.get("direct_zip_configure_ini")),
+            True,
+        ),
+        direct_zip_skip_existing=_as_bool(
+            opts.get("direct_zip_skip_existing", data.get("direct_zip_skip_existing")),
+            True,
+        ),
+        direct_zip_prune=_as_bool(
+            opts.get("direct_zip_prune", data.get("direct_zip_prune")),
+            False,
         ),
     ).resolved()

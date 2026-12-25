@@ -116,6 +116,10 @@ def _move_finished_pack(work_dir: Path, final_ao486: Path) -> list[Path]:
 
 def build_from_recipe(recipe: PackRecipe) -> int:
     recipe = recipe.resolved()
+    if recipe.output_format == "direct_zip":
+        from packcli.direct_zip import export_direct_zip_from_recipe
+
+        return export_direct_zip_from_recipe(recipe)
     if recipe.collection_type == "exowin3x":
         from packcli.win3x import build_win3x_from_recipe
 

@@ -127,6 +127,33 @@ def main(argv=None) -> int:
         help="Path to eXoWin3x root folder (optional; falls back to bundled CSV/metadata)",
     )
 
+    p_dze = sub.add_parser(
+        "direct-zip-estimate",
+        help="Estimate selected untouched .zip sizes & destination free space (JSON)",
+    )
+    p_dze.add_argument("--collection", required=True, help="eXoDOS or eXoWin3x folder")
+    p_dze.add_argument(
+        "--collection-type",
+        default="exodos",
+        choices=("exodos", "exowin3x"),
+        help="Collection type",
+    )
+    p_dze.add_argument("--output", default="", help="Destination SD root or staging folder")
+    p_dze.add_argument("--pack-name", default="", help="Pack name for staging folder preview")
+    p_dze.add_argument("--cache-gb", type=int, default=32, help="MiSTer LRU cache budget (GB)")
+    p_dze.add_argument(
+        "--games-file",
+        default="",
+        help="UTF-8 file with one selected game title per line (or read from stdin)",
+    )
+
+    p_dzi = sub.add_parser(
+        "direct-zip-apply-ini",
+        help="Safely merge [flynnsbit/exodos] into downloader.ini and core sections into MiSTer.ini",
+    )
+    p_dzi.add_argument("--sd-root", required=True, help="MiSTer SD card root (/media/fat)")
+    p_dzi.add_argument("--cache-gb", type=int, default=32, help="MiSTer LRU cache budget (GB)")
+
     args = parser.parse_args(argv)
 
     if args.cmd == "doctor":
@@ -177,6 +204,24 @@ def main(argv=None) -> int:
         from packcli.win3x import run_win3x_catalog
 
         return run_win3x_catalog(args.collection)
+    if args.cmd == "direct-zip-estimate":
+        from packcli.direct_zip import run_direct_zip_estimate
+
+        return run_direct_zip_estimate(
+            collection=args.collection,
+            collection_type=args.collection_type,
+            output=args.output,
+            pack_name=args.pack_name,
+            cache_gb=args.cache_gb,
+            games_file=args.games_file,
+        )
+    if args.cmd == "direct-zip-apply-ini":
+        from packcli.direct_zip import run_direct_zip_apply_ini
+
+        return run_direct_zip_apply_ini(
+            sd_root=args.sd_root,
+            cache_gb=args.cache_gb,
+        )
     parser.print_help()
     return 2
 
